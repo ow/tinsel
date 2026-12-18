@@ -35,6 +35,9 @@
         cargoRoot = "backend";
         buildAndTestSubdir = "backend";
         cargoLock.lockFile = ./backend/Cargo.lock;
+        # nixpkgs' cargo hook links aws-lc-sys and libsqlite3-sys against system libraries found by pkg-config.
+        nativeBuildInputs = [pkgs.pkg-config];
+        buildInputs = [pkgs.aws-lc pkgs.sqlite];
         # Tests talk to fake devices on localhost and are run separately in CI.
         doCheck = false;
       };
