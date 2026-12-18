@@ -8,23 +8,23 @@ publish = false
 [dependencies]
 axum = { version = "=0.8.9", features = ["ws", "macros"] }
 base64 = "=0.23.1"
-chrono = { version = "=0.4.45", default-features = false, features = ["std", "now"] }
+chrono = { version = "=0.4.46", default-features = false, features = ["std", "now"] }
 chrono-tz = "=0.10.4"
 futures-util = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "jpeg"] }
 nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
-rand = "=0.10.4"
+rand = "=0.10.5"
 rquickjs = "=0.15.0"
 rumqttc = { version = "=0.25.1", default-features = false }
-rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
-sha2 = "=0.11.2"
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "backup"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
+tokio = { version = "=1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tower-http = { version = "=0.7.1", features = ["fs", "set-header"] }
-tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
-ureq = { version = "=3.5.2", features = ["json"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+ureq = { version = "=3.6.0", features = ["json"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
