@@ -11,12 +11,13 @@ use crate::{
         Device, DeviceKind, Fixture, FixtureState, Look, ScriptKind, ScriptSource, Slot,
         TransitionChoice, TransitionSpec, Transitions,
     },
+    playback::{self, Outcome as TwinklySend},
     script::{Rgb, Scripts},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex, RwLock,
         mpsc::{self, RecvTimeoutError},
@@ -45,10 +46,24 @@ pub enum Transition {
     Spec(TransitionSpec),
 }
 
+// A handful of these are sent per change; their size doesn't matter.
+/// Temporary highlight on a device's LEDs (for identifying a string or finding
+/// a split boundary).
+#[derive(Clone, Copy, Debug)]
+pub struct IdentifySpec {
+    pub start: usize,
+    pub count: usize,
+    pub color: [f32; 3],
+    pub duration: Duration,
+}
+
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     Configure(Device, Vec<Fixture>),
     Apply {
         fixture: String,
+        requested_at: Instant,
+        entry: Option<playback::Entry>,
         state: FixtureState,
         transition: Transition,
         /// Brightness changes ramp over this long.
@@ -56,8 +71,12 @@ pub enum Command {
         /// An unsaved script to show instead of the look's saved one.
         draft: Option<ScriptSource>,
     },
-    /// Lights `count` LEDs from `start` (device order) and dims the rest.
-    Identify(Option<(usize, usize)>),
+    /// Lights `count` LEDs from `start` (device order) in `color` and dims the rest.
+    Identify(Option<IdentifySpec>),
+    /// Shows exactly these colours (one per LED in device order, the bytes
+    /// as sent) in place of the lights' looks, while a map is scanned;
+    /// `None` hands the string back. Lapses by itself when not repeated.
+    Paint(Option<Vec<[u8; 3]>>),
     /// A saved script changed; looks using it switch to the new version.
     ScriptChanged(String),
     ClearMovies,
@@ -72,11 +91,49 @@ pub struct DeviceStatus {
     /// `idle`, `live` or `movie`.
     pub output: String,
     pub fps: f32,
+    pub local_fps: Option<f32>,
+    #[serde(skip)]
+    recorder: Option<playback::Recorder>,
+    #[serde(skip)]
+    stream_period: Option<Duration>,
     pub late_frames: u64,
+    pub startup: Option<StartupStats>,
     pub error: Option<String>,
     pub movie: Option<String>,
     pub fixture_errors: HashMap<String, String>,
     pub gestalt: Option<device::Gestalt>,
+}
+
+const STARTUP_WINDOW: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupStats {
+    /// Shared server-monotonic origin. Equal values identify the same action.
+    start_tick_ms: u64,
+    first_local_send_ms: Option<u64>,
+    attempted_frames: u32,
+    locally_sent_frames: u32,
+    not_ready_frames: u32,
+    failed_frames: u32,
+    late_frames: u32,
+    elapsed_ms: u64,
+}
+
+impl StartupStats {
+    fn record(&mut self, elapsed: Duration, late: bool, send: TwinklySend) {
+        self.elapsed_ms = elapsed.as_millis() as u64;
+        self.attempted_frames += 1;
+        self.late_frames += u32::from(late);
+        match send {
+            TwinklySend::NoToken | TwinklySend::NoSocket => self.not_ready_frames += 1,
+            TwinklySend::Sent => {
+                self.locally_sent_frames += 1;
+                self.first_local_send_ms.get_or_insert(self.elapsed_ms);
+            }
+            TwinklySend::Failed => self.failed_frames += 1,
+        }
+    }
 }
 
 /// A fixture's current colours (brightness applied, before gamma), for the UI.
@@ -93,6 +150,7 @@ struct Handle {
 
 pub struct Engine {
     workers: Mutex<HashMap<String, Handle>>,
+    playback_starts: Mutex<VecDeque<(String, Instant)>>,
     pub status: Arc<RwLock<HashMap<String, DeviceStatus>>>,
     frames: broadcast::Sender<Arc<Frame>>,
     lookup: ScriptLookup,
@@ -103,11 +161,33 @@ impl Engine {
     pub fn new(lookup: ScriptLookup, transitions: Transitions) -> Self {
         Self {
             workers: Mutex::new(HashMap::new()),
+            playback_starts: Mutex::new(VecDeque::new()),
             status: Arc::new(RwLock::new(HashMap::new())),
             frames: broadcast::channel(256).0,
             lookup,
             transitions: Arc::new(RwLock::new(transitions)),
         }
+    }
+
+    /// A client-generated ID links the requests of one multi-light action.
+    /// Timestamp the first request on the server, never trust client clocks.
+    pub fn playback_start(&self, batch: Option<&str>) -> Instant {
+        let now = Instant::now();
+        let Some(batch) = batch
+            .filter(|id| id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
+        else {
+            return now;
+        };
+        let mut starts = self.playback_starts.lock().unwrap();
+        starts.retain(|(_, start)| now.saturating_duration_since(*start) < STARTUP_WINDOW);
+        if let Some((_, start)) = starts.iter().find(|(id, _)| id == batch) {
+            return *start;
+        }
+        if starts.len() == 32 {
+            starts.pop_front();
+        }
+        starts.push_back((batch.to_owned(), now));
+        now
     }
 
     /// Replaces the transitions for all lights.
@@ -118,6 +198,10 @@ impl Engine {
     #[cfg(test)]
     pub fn transitions(&self) -> Transitions {
         self.transitions.read().unwrap().clone()
+    }
+
+    pub fn recorder(&self, device: &str) -> Option<playback::Recorder> {
+        self.status.read().ok()?.get(device)?.recorder.clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Frame>> {
@@ -219,8 +303,9 @@ struct Upload {
 #[derive(Default)]
 struct ControlState {
     desired: Option<Desired>,
-    /// Bumped whenever the worker asks again, so the device's actual mode is rechecked.
     generation: u64,
+    /// An explicit mode request, distinct from non-mutating configuration updates.
+    desired_generation: u64,
     device: Option<Device>,
     upload: Option<Upload>,
     clear_movies: bool,
@@ -228,6 +313,7 @@ struct ControlState {
 }
 
 struct Control {
+    recorder: playback::Recorder,
     state: Mutex<ControlState>,
     wake: Condvar,
     token: Mutex<Option<[u8; 8]>>,
@@ -244,6 +330,13 @@ impl Control {
         state.generation += 1;
         self.wake.notify_all();
     }
+
+    fn desire(&self, desired: Desired) {
+        self.update(|state| {
+            state.desired = Some(desired);
+            state.desired_generation += 1;
+        });
+    }
 }
 
 fn movie_id_from_hash(data: &[u8]) -> String {
@@ -259,13 +352,39 @@ fn movie_id_from_hash(data: &[u8]) -> String {
     )
 }
 
+const MODE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Power is controller-wide. The engine's output ("idle", "live" or
+/// "movie") only describes what Glimmer itself is sending.
+fn observe_mode(status: &mut DeviceStatus, observation: Result<&str, &str>) {
+    match observation {
+        Ok(mode) => {
+            status.online = true;
+            status.mode = Some(mode.into());
+            if status
+                .error
+                .as_deref()
+                .is_some_and(|e| !e.starts_with("script"))
+            {
+                status.error = None;
+            }
+        }
+        Err(error) => {
+            status.online = false;
+            status.mode = None;
+            status.error = Some(error.into());
+        }
+    }
+}
+
 fn run_control(
     mut device: Device,
     control: Arc<Control>,
     status: Arc<RwLock<HashMap<String, DeviceStatus>>>,
 ) {
-    let mut client = Client::new(&device.ip);
-    let mut seen_generation = 0;
+    let mut client = Client::new(&device.ip).recording(control.recorder.clone());
+    let mut seen_generation = None;
+    let mut seen_desired = 0;
     let mut applied = Desired::Untouched;
     let mut last_mode_check = Instant::now() - Duration::from_secs(60);
     let mut last_gestalt = Instant::now() - Duration::from_secs(600);
@@ -282,22 +401,25 @@ fn run_control(
             let (mut guard, _) = control
                 .wake
                 .wait_timeout_while(guard, Duration::from_secs(2), |s| {
-                    !s.stop && s.generation == seen_generation
+                    !s.stop && Some(s.generation) == seen_generation
                 })
                 .unwrap();
             if guard.stop {
                 return;
             }
-            if guard.generation != seen_generation {
-                seen_generation = guard.generation;
+            seen_generation = Some(guard.generation);
+            if guard.desired_generation != seen_desired {
+                seen_desired = guard.desired_generation;
                 if matches!(applied, Desired::Off | Desired::Live) {
                     applied = Desired::Untouched;
                 }
             }
             if let Some(d) = guard.device.take() {
                 if d.ip != device.ip {
-                    client = Client::new(&d.ip);
+                    client = Client::new(&d.ip).recording(control.recorder.clone());
                     applied = Desired::Untouched;
+                    last_mode_check = Instant::now() - MODE_CHECK_INTERVAL;
+                    last_gestalt = Instant::now() - Duration::from_secs(60);
                 }
                 device = d;
             }
@@ -309,17 +431,22 @@ fn run_control(
             )
         };
 
-        if last_gestalt.elapsed() > Duration::from_secs(60) {
+        // Reading a mode does not change the light. Check even when Glimmer
+        // has never sent a command, or when someone uses the Twinkly app.
+        let observed = if last_mode_check.elapsed() >= MODE_CHECK_INTERVAL {
+            last_mode_check = Instant::now();
+            let mode = client.mode();
+            set_status(&|s| observe_mode(s, mode.as_deref().map_err(String::as_str)));
+            Some(mode)
+        } else {
+            None
+        };
+        if last_gestalt.elapsed() >= Duration::from_secs(60)
+            && observed.as_ref().is_some_and(Result::is_ok)
+        {
             last_gestalt = Instant::now();
-            match client.gestalt() {
-                Ok(g) => set_status(&|s| {
-                    s.online = true;
-                    s.gestalt = Some(g.clone());
-                }),
-                Err(e) => set_status(&|s| {
-                    s.online = false;
-                    s.error = Some(format!("unreachable: {e}"));
-                }),
+            if let Ok(g) = client.gestalt() {
+                set_status(&|s| s.gestalt = Some(g.clone()));
             }
         }
 
@@ -369,10 +496,14 @@ fn run_control(
                 Desired::Untouched => {}
                 Desired::Off => {
                     if applied != Desired::Off {
-                        if client.mode()? != "off" {
+                        let mode = match &observed {
+                            Some(mode) => mode.clone()?,
+                            None => client.mode()?,
+                        };
+                        if mode != "off" {
                             client.set_mode("off")?;
                         }
-                        set_status(&|s| s.mode = Some("off".into()));
+                        set_status(&|s| observe_mode(s, Ok("off")));
                         applied = Desired::Off;
                     }
                 }
@@ -383,15 +514,16 @@ fn run_control(
                         client.set_brightness(100)?;
                         hw_brightness_changed = false;
                     }
-                    if applied != Desired::Live
-                        || last_mode_check.elapsed() > Duration::from_secs(5)
-                    {
+                    if applied != Desired::Live || observed.is_some() {
                         last_mode_check = Instant::now();
-                        let mode = client.mode()?;
+                        let mode = match &observed {
+                            Some(mode) => mode.clone()?,
+                            None => client.mode()?,
+                        };
                         if mode != "rt" {
                             client.set_mode("rt")?;
                         }
-                        set_status(&|s| s.mode = Some("rt".into()));
+                        set_status(&|s| observe_mode(s, Ok("rt")));
                         applied = Desired::Live;
                     }
                 }
@@ -411,31 +543,31 @@ fn run_control(
                             *control.movie_failed.lock().unwrap() = Some(e.clone());
                             return Err(e);
                         }
-                        set_status(&|s| s.mode = Some("movie".into()));
+                        set_status(&|s| observe_mode(s, Ok("movie")));
                         applied = desired.clone();
                     }
                 }
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => set_status(&|s| {
-                s.online = true;
-                if s.error.as_deref().is_some_and(|e| !e.starts_with("script")) {
-                    s.error = None;
-                }
-            }),
-            Err(e) => {
-                client.forget_token();
-                *control.token.lock().unwrap() = None;
-                // Retry everything on the next round.
-                applied = Desired::Untouched;
-                set_status(&|s| {
-                    s.online = !e.contains("connect") && !e.contains("timed out");
+        if let Err(e) = result {
+            client.forget_token();
+            *control.token.lock().unwrap() = None;
+            // Retry everything on the next round. A transport failure is
+            // different from a reachable controller refusing a command.
+            applied = Desired::Untouched;
+            set_status(&|s| {
+                let lower = e.to_ascii_lowercase();
+                if lower.contains("connect")
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                {
+                    observe_mode(s, Err(&e));
+                } else {
                     s.error = Some(e.clone());
-                });
-                thread::sleep(Duration::from_secs(2));
-            }
+                }
+            });
+            thread::sleep(Duration::from_secs(2));
         }
     }
 }
@@ -457,6 +589,7 @@ fn run_lifx_control(
     };
     let mut client = device::lifx::Client::new(&device.ip).ok();
     let mut seen = 0u64;
+    let mut seen_desired = 0;
     let mut applied = Desired::Untouched;
     check_lifx(&mut client, &target, &status, &id);
     let mut last_check = Instant::now();
@@ -472,8 +605,9 @@ fn run_lifx_control(
             if guard.stop {
                 return;
             }
-            if guard.generation != seen {
-                seen = guard.generation;
+            seen = guard.generation;
+            if guard.desired_generation != seen_desired {
+                seen_desired = guard.desired_generation;
                 if matches!(applied, Desired::Off | Desired::Live) {
                     applied = Desired::Untouched;
                 }
@@ -493,7 +627,7 @@ fn run_lifx_control(
             }
             device = next;
         }
-        if last_check.elapsed() > Duration::from_secs(60) {
+        if last_check.elapsed() >= MODE_CHECK_INTERVAL {
             last_check = Instant::now();
             check_lifx(&mut client, &target, &status, &id);
         }
@@ -506,7 +640,8 @@ fn run_lifx_control(
                 Desired::Off => {
                     if applied != Desired::Off {
                         client.power(false)?;
-                        set_status(&|s| s.mode = Some("off".into()));
+                        // The UDP command doesn't carry an acknowledgement.
+                        last_check = Instant::now() - MODE_CHECK_INTERVAL;
                         applied = Desired::Off;
                     }
                     Ok(())
@@ -515,7 +650,7 @@ fn run_lifx_control(
                 Desired::Live | Desired::Movie { .. } => {
                     if applied != Desired::Live {
                         client.power(true)?;
-                        set_status(&|s| s.mode = Some("on".into()));
+                        last_check = Instant::now() - MODE_CHECK_INTERVAL;
                         applied = Desired::Live;
                     }
                     Ok(())
@@ -525,12 +660,9 @@ fn run_lifx_control(
         if let Err(e) = result {
             *target.lock().unwrap() = None;
             applied = Desired::Untouched;
-            set_status(&|s| {
-                s.online = false;
-                s.error = Some(e.clone());
-            });
-            // Look for the bulb again on the next round, not in a minute.
-            last_check = Instant::now() - Duration::from_secs(60);
+            set_status(&|s| observe_mode(s, Err(&e)));
+            // Look for the bulb again on the next round.
+            last_check = Instant::now() - MODE_CHECK_INTERVAL;
             std::thread::sleep(Duration::from_secs(1));
         }
     }
@@ -549,26 +681,28 @@ fn check_lifx(
     };
     let Some(client) = client.as_mut() else {
         *target.lock().unwrap() = None;
-        set(&|s| {
-            s.online = false;
-            s.error = Some("no LIFX address".into());
-        });
+        set(&|s| observe_mode(s, Err("no LIFX address")));
         return;
     };
-    match client.version() {
-        Ok(_) => {
+    // Learn the serial if we don't have one, then query the bulb's real
+    // power rather than inferring it from Glimmer's output.
+    let needs_target = target.lock().unwrap().is_none();
+    let state = (|| {
+        if needs_target {
+            client.version()?;
+        }
+        client.state()
+    })();
+    match state {
+        Ok(state) => {
             *target.lock().unwrap() = Some(client.target());
-            set(&|s| {
-                s.online = true;
-                s.error = None;
-            });
+            let mode = if state.power == 0 { "off" } else { "on" };
+            set(&|s| observe_mode(s, Ok(mode)));
         }
         Err(e) => {
             *target.lock().unwrap() = None;
-            set(&|s| {
-                s.online = false;
-                s.error = Some(format!("unreachable: {e}"));
-            });
+            client.set_target([0; 8]);
+            set(&|s| observe_mode(s, Err(&e)));
         }
     }
 }
@@ -584,7 +718,36 @@ struct Layer {
     version: i64,
     started: f64,
     loop_s: Option<f64>,
+    /// Runs on the clock all strings share, not from when it was put on.
+    synced: bool,
 }
+
+/// The time shown by looks on lights that share a mapped space wraps this
+/// often, so it stays precise however long the server runs.
+const SYNC_WRAP: f64 = 6.0 * 3600.0;
+
+impl Layer {
+    /// The effect's time at `now`. Lights sharing a mapped space all read
+    /// the same clock, so one effect drawn across several strings moves as
+    /// one; a looping effect wraps at a whole number of its loops.
+    fn time(&self, now: f64) -> f64 {
+        if self.synced {
+            let wrap = self
+                .loop_s
+                .filter(|p| *p > 0.01)
+                .map_or(SYNC_WRAP, |p| (SYNC_WRAP / p).floor().max(1.0) * p);
+            now.rem_euclid(wrap)
+        } else {
+            now - self.started
+        }
+    }
+}
+
+/// When the first render thread started: the clock every thread reads.
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// A scan's colours lapse this long after they were last sent.
+const PAINT_LASTS: Duration = Duration::from_secs(120);
 
 enum Source {
     Black,
@@ -679,6 +842,101 @@ struct MoviePlayback {
     hw: f32,
 }
 
+/// A send slot on the shared monotonic epoch, not an offset to animation time.
+/// Spread controllers of the same cadence evenly, independent of thread and
+/// request order. Different rates naturally drift through each other's slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SendSlot {
+    period: Duration,
+    phase: Duration,
+}
+
+impl SendSlot {
+    fn for_stream(
+        id: &str,
+        period: Duration,
+        workers: &HashMap<String, DeviceStatus>,
+    ) -> Option<Self> {
+        let (mut rank, mut count, mut other) = (0, 1, false);
+        for (peer, status) in workers {
+            if peer == id || status.stream_period.is_none() {
+                continue;
+            }
+            other = true;
+            if status.stream_period == Some(period) {
+                count += 1;
+                rank += u32::from(peer.as_str() < id);
+            }
+        }
+        other.then(|| Self {
+            period,
+            phase: period * (2 * rank + 1) / (2 * count),
+        })
+    }
+
+    fn after(self, epoch: Instant, now: Instant) -> Instant {
+        let period = self.period.as_nanos();
+        let elapsed = now.duration_since(epoch).as_nanos();
+        let wait = period - (elapsed + period - self.phase.as_nanos()) % period;
+        now + Duration::from_nanos(wait as u64)
+    }
+}
+
+/// Keep a group's next deadline across Apply commands, which otherwise
+/// request an immediate frame from every worker at once.
+#[derive(Default)]
+struct SendSchedule {
+    scheduled: Option<(SendSlot, Instant)>,
+    last_tick: Option<Instant>,
+}
+
+impl SendSchedule {
+    fn deadline(
+        &mut self,
+        slot: Option<SendSlot>,
+        epoch: Instant,
+        now: Instant,
+        requested: Instant,
+    ) -> Instant {
+        let Some(slot) = slot else {
+            self.scheduled = None;
+            return requested;
+        };
+        if let Some((current, at)) = self.scheduled
+            && current == slot
+        {
+            return at;
+        }
+        // Membership or rate changed. Don't double-send at a slot boundary.
+        let earliest = self
+            .last_tick
+            .map_or(now, |last| now.max(last + slot.period / 2));
+        let at = slot.after(epoch, earliest);
+        self.scheduled = Some((slot, at));
+        at
+    }
+
+    /// The start of this frame on the shared timeline, before the send offset.
+    fn frame_start(&self) -> Option<Instant> {
+        self.scheduled.map(|(slot, at)| at - slot.phase)
+    }
+
+    fn tick(&mut self, epoch: Instant, now: Instant) -> bool {
+        if let Some((slot, at)) = &mut self.scheduled {
+            // Allow ordinary timer jitter, but don't emit a stale frame on a
+            // shared late wake. Wait for the next assigned slot, never catch up.
+            if now.saturating_duration_since(*at) > (slot.period / 2).min(Duration::from_millis(12))
+            {
+                *at = slot.after(epoch, now);
+                return false;
+            }
+            *at += slot.period;
+        }
+        self.last_tick = Some(now);
+        true
+    }
+}
+
 struct Worker {
     device: Device,
     fixtures: Vec<FixtureRt>,
@@ -692,9 +950,11 @@ struct Worker {
     frames: broadcast::Sender<Arc<Frame>>,
     clock: Instant,
     serial: u64,
-    identify: Option<(usize, usize, Instant)>,
+    identify: Option<(IdentifySpec, Instant)>,
+    paint: Option<(Vec<[u8; 3]>, Instant)>,
     output: Output,
     last_change: f64,
+    startup: Option<(Instant, StartupStats)>,
     failed_bakes: HashSet<String>,
     sender: Option<device::rt::Sender>,
     lifx: Option<device::lifx::Client>,
@@ -729,14 +989,17 @@ fn run_worker(
     lookup: ScriptLookup,
     transitions: SharedTransitions,
 ) {
+    let recorder = playback::Recorder::default();
     status.write().unwrap().insert(
         device.id.clone(),
         DeviceStatus {
+            recorder: (device.kind == DeviceKind::Twinkly).then(|| recorder.clone()),
             output: "idle".into(),
             ..Default::default()
         },
     );
     let control = Arc::new(Control {
+        recorder,
         state: Mutex::new(ControlState::default()),
         wake: Condvar::new(),
         token: Mutex::new(None),
@@ -791,11 +1054,13 @@ fn run_worker(
         control: control.clone(),
         status,
         frames,
-        clock: Instant::now(),
+        clock: *EPOCH.get_or_init(Instant::now),
         serial: 0,
         identify: None,
+        paint: None,
         output: Output::Idle,
         last_change: 0.0,
+        startup: None,
         failed_bakes: HashSet::new(),
         frame: vec![],
         brightness: vec![],
@@ -980,6 +1245,7 @@ impl Worker {
             version: source.version,
             started: self.now(),
             loop_s,
+            synced: layout::in_space(&self.device, &self.fixtures[idx].cfg),
         })
     }
 
@@ -1235,7 +1501,7 @@ impl Worker {
                         Source::Frozen(v) => Some(v.as_slice()),
                         Source::Layer(l) => {
                             let instance = l.instance.trim_start_matches("shared:");
-                            match self.scripts.render(instance, now - l.started, dt, &mut f.a) {
+                            match self.scripts.render(instance, l.time(now), dt, &mut f.a) {
                                 Ok(()) => Some(f.a.as_slice()),
                                 Err(e) => {
                                     error = Some(e);
@@ -1246,10 +1512,7 @@ impl Worker {
                     };
                     let b = match (&f.layer, f.state.power) {
                         (Some(l), true) => {
-                            match self
-                                .scripts
-                                .render(&l.instance, now - l.started, dt, &mut f.b)
-                            {
+                            match self.scripts.render(&l.instance, l.time(now), dt, &mut f.b) {
                                 Ok(()) => Some(f.b.as_slice()),
                                 Err(e) => {
                                     error = Some(e);
@@ -1284,9 +1547,9 @@ impl Worker {
                         }
                     }
                 } else if let (Some(l), true) = (&f.layer, f.state.power)
-                    && let Err(e) =
-                        self.scripts
-                            .render(&l.instance, now - l.started, dt, &mut f.out)
+                    && let Err(e) = self
+                        .scripts
+                        .render(&l.instance, l.time(now), dt, &mut f.out)
                 {
                     error = Some(e);
                 }
@@ -1306,16 +1569,21 @@ impl Worker {
                 self.fixture_error(&id, Some(e));
             }
         }
-        if let Some((start, count, _)) = self.identify {
+        if let Some((spec, _)) = self.identify {
             for i in 0..self.device.led_count {
-                let on = i >= start && i < start + count;
-                let c = if on {
-                    [1.0, 1.0, 1.0]
-                } else {
-                    [0.0, 0.05, 0.25]
-                };
+                let on = i >= spec.start && i < spec.start.saturating_add(spec.count);
+                let c = if on { spec.color } else { [0.0, 0.05, 0.25] };
                 self.frame[i * 3..i * 3 + 3].copy_from_slice(&c);
                 self.brightness[i] = if on { 1.0 } else { 0.4 };
+            }
+        }
+        if let Some((colors, _)) = &self.paint {
+            for i in 0..self.device.led_count {
+                let c = colors.get(i).copied().unwrap_or([0; 3]);
+                for (k, channel) in c.into_iter().enumerate() {
+                    self.frame[i * 3 + k] = channel as f32 / 255.0;
+                }
+                self.brightness[i] = 1.0;
             }
         }
     }
@@ -1329,7 +1597,7 @@ impl Worker {
             let mut rgb = Vec::with_capacity(f.cfg.count * 3);
             for i in 0..f.cfg.count {
                 let d = f.device_index(i);
-                let k = if self.identify.is_some() {
+                let k = if self.identify.is_some() || self.paint.is_some() {
                     self.brightness.get(d).copied().unwrap_or(0.0)
                 } else {
                     b
@@ -1347,7 +1615,9 @@ impl Worker {
     }
 
     fn active(&self) -> bool {
-        self.identify.is_some() || self.fixtures.iter().any(FixtureRt::active)
+        self.identify.is_some()
+            || self.paint.is_some()
+            || self.fixtures.iter().any(FixtureRt::active)
     }
 
     fn handle(&mut self, command: Command) -> bool {
@@ -1356,6 +1626,8 @@ impl Worker {
             Command::Configure(device, fixtures) => self.configure(device, fixtures),
             Command::Apply {
                 fixture,
+                requested_at,
+                entry,
                 state,
                 transition,
                 brightness_ms,
@@ -1369,6 +1641,37 @@ impl Worker {
                         && f.state.look == state.look
                         && f.state.playlist_id == state.playlist_id
                         && f.fade.is_none();
+                    if self.device.kind == DeviceKind::Twinkly
+                        && (draft.is_some()
+                            || state.power != f.state.power
+                            || f.state.look != state.look
+                            || f.state.playlist_id != state.playlist_id)
+                    {
+                        self.control
+                            .recorder
+                            .change(requested_at, &fixture, &state, entry);
+                    }
+                    if self.device.kind == DeviceKind::Twinkly
+                        && state.power
+                        && (draft.is_some()
+                            || !f.state.power
+                            || f.state.look != state.look
+                            || f.state.playlist_id != state.playlist_id)
+                        && self.paint.is_none()
+                        && !self
+                            .startup
+                            .as_ref()
+                            .is_some_and(|(start, _)| *start == requested_at)
+                    {
+                        let stats = StartupStats {
+                            start_tick_ms: requested_at
+                                .saturating_duration_since(self.clock)
+                                .as_millis() as u64,
+                            ..StartupStats::default()
+                        };
+                        self.set_status(|status| status.startup = Some(stats.clone()));
+                        self.startup = Some((requested_at, stats));
+                    }
                     if only_brightness && self.adjust_movie_brightness(idx, state.brightness) {
                         self.fixtures[idx].state = state;
                         return true;
@@ -1376,13 +1679,17 @@ impl Worker {
                     self.apply(idx, state, transition, brightness_ms, draft);
                     if matches!(self.output, Output::Idle) && !self.active() {
                         // Switched off while idle: make sure the string really is off.
-                        self.control.update(|s| s.desired = Some(Desired::Off));
+                        self.control.desire(Desired::Off);
                     }
                 }
             }
-            Command::Identify(range) => {
+            Command::Identify(spec) => {
                 self.leave_movie();
-                self.identify = range.map(|(s, c)| (s, c, Instant::now()));
+                self.identify = spec.map(|s| (s, Instant::now()));
+            }
+            Command::Paint(colors) => {
+                self.leave_movie();
+                self.paint = colors.map(|c| (c, Instant::now()));
             }
             Command::ScriptChanged(script) => {
                 for idx in 0..self.fixtures.len() {
@@ -1423,11 +1730,9 @@ impl Worker {
         };
         let desired = self.control.state.lock().unwrap().desired.clone();
         if let Some(Desired::Movie { id, .. }) = desired {
-            self.control.update(|s| {
-                s.desired = Some(Desired::Movie {
-                    id,
-                    brightness: (brightness * 100.0).round() as u8,
-                })
+            self.control.desire(Desired::Movie {
+                id,
+                brightness: (brightness * 100.0).round() as u8,
             });
         }
         true
@@ -1450,7 +1755,7 @@ impl Worker {
                     }
                 }
                 self.output = Output::Live;
-                self.control.update(|s| s.desired = Some(Desired::Live));
+                self.control.desire(Desired::Live);
                 self.set_status(|s| s.movie = None);
             }
             Output::Baking(_) => self.output = Output::Live,
@@ -1464,6 +1769,13 @@ impl Worker {
             || !self.device.prefer_movies
             || !matches!(self.output, Output::Live)
             || self.identify.is_some()
+            || self.paint.is_some()
+            // A movie plays on the string's own clock and would drift away
+            // from the other strings of its map.
+            || self
+                .fixtures
+                .iter()
+                .any(|f| f.state.power && layout::in_space(&self.device, &f.cfg))
             || now - self.last_change < 3.0
         {
             return;
@@ -1633,8 +1945,7 @@ impl Worker {
             }
         }
         let brightness = (bake.hw * 100.0).round() as u8;
-        self.control
-            .update(|s| s.desired = Some(Desired::Movie { id, brightness }));
+        self.control.desire(Desired::Movie { id, brightness });
         let seconds = bake.total as f64 / bake.fps as f64;
         self.set_status(|s| {
             s.movie = Some(format!(
@@ -1652,54 +1963,94 @@ impl Worker {
     }
 
     fn run(&mut self, rx: mpsc::Receiver<Command>) {
-        let mut last = self.now();
+        let pacer = crate::pace::Pacer::new();
+        let aligned_frames =
+            std::env::var("GLIMMER_TWINKLY_ALIGN_FRAME_TIME").as_deref() == Ok("1");
+        let mut last_render = self.now();
         let mut last_mirror = 0.0;
         let mut frames = 0u32;
+        let mut sent_frames = 0u32;
+        let mut monitor = playback::Monitor::default();
         let mut fps_window = Instant::now();
         let mut late = 0u64;
+        let mut schedule = SendSchedule::default();
+        let mut stream_period = None;
+        let mut skipped = false;
         let mut next = Instant::now();
         loop {
-            // Wait for the next frame, handling commands meanwhile.
-            let active = self.active();
-            let streaming = active && !matches!(self.output, Output::Movie(_));
-            let watching = self.frames.receiver_count() > 0;
-            let period = if streaming {
-                Duration::from_secs_f32(1.0 / self.device.max_fps.clamp(1.0, 60.0))
-            } else if active && watching {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_millis(500)
-            };
-            loop {
-                let now = Instant::now();
-                if now >= next {
-                    break;
+            // Commands may change the stream's period or take it out of live
+            // playback. Re-evaluate before waiting, not after the first send.
+            let (period, watching, now_i) = loop {
+                let active = self.active();
+                let streaming = active && !matches!(self.output, Output::Movie(_));
+                let watching = self.frames.receiver_count() > 0;
+                let period = if streaming {
+                    Duration::from_secs_f32(1.0 / self.device.max_fps.clamp(1.0, 60.0))
+                } else if active && watching {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_millis(500)
+                };
+                let live = (streaming
+                    && self.device.kind == DeviceKind::Twinkly
+                    && self.paint.is_none()
+                    && self.identify.is_none())
+                .then_some(period);
+                if live != stream_period {
+                    self.set_status(|s| s.stream_period = live);
+                    stream_period = live;
                 }
-                match rx.recv_timeout(next - now) {
+                let slot = live.and_then(|p| {
+                    SendSlot::for_stream(&self.device.id, p, &self.status.read().unwrap())
+                });
+                let now = Instant::now();
+                next = schedule.deadline(slot, self.clock, now, next);
+                if now >= next {
+                    break (period, watching, now);
+                }
+                match pacer.recv(&rx, next) {
                     Ok(cmd) => {
                         if !self.handle(cmd) {
                             return;
                         }
-                        // A change shows on the very next frame.
                         if !matches!(self.output, Output::Movie(_)) && self.active() {
                             next = next.min(Instant::now());
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Timeout) => break (period, watching, Instant::now()),
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
+            };
+            let frame_start = if aligned_frames {
+                schedule.frame_start()
+            } else {
+                None
+            };
+            if !schedule.tick(self.clock, now_i) {
+                late += 1;
+                skipped = true;
+                continue;
             }
-            let now_i = Instant::now();
-            if now_i > next + period {
+            let lateness = now_i.saturating_duration_since(next);
+            let frame_late = now_i > next + period;
+            if frame_late {
                 late += 1;
                 next = now_i + period;
             } else {
                 next += period;
             }
-            if let Some((_, _, at)) = self.identify
-                && at.elapsed() > Duration::from_secs(120)
+            let frame_late = std::mem::take(&mut skipped) || frame_late;
+            if let Some((spec, at)) = self.identify
+                && at.elapsed() > spec.duration
             {
                 self.identify = None;
+            }
+            if self
+                .paint
+                .as_ref()
+                .is_some_and(|p| p.1.elapsed() > PAINT_LASTS)
+            {
+                self.paint = None;
             }
 
             let movie_failed = self.control.movie_failed.lock().unwrap().take();
@@ -1711,8 +2062,12 @@ impl Worker {
                 self.set_status(|s| s.movie = Some(format!("staying live: {e}")));
             }
             if fps_window.elapsed() >= Duration::from_secs(2) {
-                let fps = frames as f32 / fps_window.elapsed().as_secs_f32();
+                let elapsed = fps_window.elapsed().as_secs_f32();
+                let fps = frames as f32 / elapsed;
+                let local_fps = (self.device.kind == DeviceKind::Twinkly)
+                    .then_some(sent_frames as f32 / elapsed);
                 frames = 0;
+                sent_frames = 0;
                 fps_window = Instant::now();
                 let output = match self.output {
                     Output::Movie(_) => "movie",
@@ -1721,31 +2076,42 @@ impl Worker {
                 };
                 self.set_status(|s| {
                     s.fps = fps;
+                    s.local_fps = local_fps;
                     s.late_frames = late;
                     s.output = output.into();
                 });
             }
 
             let now = self.now();
-            let dt = (now - last).clamp(0.0, 0.5);
-            last = now;
+            // Keep the animation sample independent from send phase and wake jitter.
+            // A just-applied effect can be newer than this frame's epoch; never
+            // render it before it exists or let scripts step backward on a rate change.
+            let render_now = frame_start
+                .map(|at| at.duration_since(self.clock).as_secs_f64())
+                .filter(|at| *at >= self.last_change)
+                .unwrap_or(now)
+                .max(last_render);
+            let dt = (render_now - last_render).min(0.5);
+            last_render = render_now;
             let active = self.active();
             match (&self.output, active) {
                 (Output::Idle, true) => {
                     self.output = Output::Live;
-                    self.control.update(|s| s.desired = Some(Desired::Live));
+                    self.control.desire(Desired::Live);
                     self.set_status(|s| s.output = "live".into());
                 }
                 (Output::Idle, false) => continue,
                 (_, false) => {
                     // Everything faded out: send black and switch the string off.
                     self.frame.iter_mut().for_each(|v| *v = 0.0);
-                    self.send_frame();
+                    let _ = self.send_frame();
                     self.output = Output::Idle;
-                    self.control.update(|s| s.desired = Some(Desired::Off));
+                    monitor.pause();
+                    self.control.desire(Desired::Off);
                     self.set_status(|s| {
                         s.output = "idle".into();
                         s.fps = 0.0;
+                        s.local_fps = None;
                         s.movie = None;
                     });
                     self.publish_mirror_black();
@@ -1754,13 +2120,50 @@ impl Worker {
                 _ => {}
             }
             let in_movie = matches!(self.output, Output::Movie(_));
+            if in_movie || self.paint.is_some() || self.identify.is_some() {
+                monitor.pause();
+            }
             if in_movie && !watching {
                 continue;
             }
-            self.render(now, dt);
+            self.render(render_now, dt);
             if !in_movie {
-                self.send_frame();
+                let rendered = Instant::now();
+                let report = self.send_frame();
+                let send = report.map(|r| r.outcome);
                 frames += 1;
+                sent_frames += u32::from(send == Some(TwinklySend::Sent));
+                if let Some(report) = report
+                    && self.paint.is_none()
+                    && self.identify.is_none()
+                {
+                    let timing = playback::Timing {
+                        tick: now_i,
+                        period,
+                        lateness,
+                        rendered,
+                        finished: Instant::now(),
+                    };
+                    monitor.record(&self.control.recorder, timing, report, &mut self.bytes);
+                }
+                if self.paint.is_none()
+                    && let (Some(send), Some((started, stats))) = (send, &mut self.startup)
+                {
+                    let elapsed = started.elapsed();
+                    let first = stats.first_local_send_ms.is_none() && send == TwinklySend::Sent;
+                    let previous_bucket = stats.elapsed_ms / 500;
+                    if elapsed <= STARTUP_WINDOW {
+                        stats.record(elapsed, frame_late, send);
+                        if first || stats.elapsed_ms / 500 != previous_bucket {
+                            let snapshot = stats.clone();
+                            self.set_status(|status| status.startup = Some(snapshot));
+                        }
+                    } else {
+                        let snapshot = stats.clone();
+                        self.startup = None;
+                        self.set_status(|status| status.startup = Some(snapshot));
+                    }
+                }
             }
             if now - last_mirror >= 1.0 / 15.0 {
                 last_mirror = now;
@@ -1786,23 +2189,44 @@ impl Worker {
         }
     }
 
-    fn send_frame(&mut self) {
+    fn send_frame(&mut self) -> Option<playback::Send> {
         match self.device.kind {
-            DeviceKind::Twinkly => self.send_twinkly(),
-            DeviceKind::Lifx => self.send_lifx(),
+            DeviceKind::Twinkly => Some(self.send_twinkly()),
+            DeviceKind::Lifx => {
+                self.send_lifx();
+                None
+            }
         }
     }
 
-    fn send_twinkly(&mut self) {
+    fn send_twinkly(&mut self) -> playback::Send {
         let token = *self.control.token.lock().unwrap();
-        let (Some(token), Some(sender)) = (token, &self.sender) else {
-            return;
+        match &self.paint {
+            Some((colors, _)) => {
+                self.device
+                    .output
+                    .encode_raw(colors, self.device.led_count, &mut self.bytes)
+            }
+            None => self
+                .device
+                .output
+                .encode(&self.frame, &self.brightness, &mut self.bytes),
+        }
+        let (outcome, packets_sent) = match (token, &self.sender) {
+            (_, None) => (TwinklySend::NoSocket, 0),
+            (None, _) => (TwinklySend::NoToken, 0),
+            (Some(token), Some(sender)) => match sender.send(&token, &self.bytes) {
+                Ok(sent) => (TwinklySend::Sent, sent),
+                Err((sent, e)) => {
+                    tracing::debug!("{}: sending a frame failed: {e}", self.device.id);
+                    (TwinklySend::Failed, sent)
+                }
+            },
         };
-        self.device
-            .output
-            .encode(&self.frame, &self.brightness, &mut self.bytes);
-        if let Err(e) = sender.send(&token, &self.bytes) {
-            tracing::debug!("{}: sending a frame failed: {e}", self.device.id);
+        playback::Send {
+            outcome,
+            packets_expected: self.bytes.len().div_ceil(device::rt::FRAGMENT),
+            packets_sent,
         }
     }
 
@@ -1866,6 +2290,403 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_cadences_keep_slots_on_apply_and_after_a_shared_stall() {
+        // Seven 25 Hz controllers, two 20 Hz, two 30 Hz; sizes in v3 datagrams.
+        let packets = [4, 2, 1, 1, 1, 2, 1, 5, 5, 1, 1];
+        let epoch = Instant::now();
+        let peers: HashMap<_, _> = (0..packets.len())
+            .rev()
+            .map(|i| {
+                let fps = [25., 20., 30.][usize::from(i >= 7) + usize::from(i >= 9)];
+                (
+                    format!("id-{i:02}"),
+                    DeviceStatus {
+                        stream_period: Some(Duration::from_secs_f32(1.0 / fps)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let wake = epoch + Duration::from_millis(119);
+        let mut recovered = Vec::new();
+        for (id, peer) in &peers {
+            let period = peer.stream_period.unwrap();
+            let slot = SendSlot::for_stream(id, period, &peers).unwrap();
+            let mut schedule = SendSchedule::default();
+            let first = schedule.deadline(Some(slot), epoch, epoch, epoch);
+            assert!(first > epoch && first <= epoch + period);
+            assert!(schedule.tick(epoch, first));
+            // Applying another effect requests an immediate frame; it must not reset the slot.
+            assert_eq!(
+                schedule.deadline(Some(slot), epoch, first, first),
+                first + period
+            );
+            assert!(
+                !schedule.tick(epoch, wake),
+                "skip stale work on the shared wake"
+            );
+            let mut at = schedule.deadline(Some(slot), epoch, wake, wake);
+            assert!(at > wake && at <= wake + period);
+            assert_eq!((at - first).as_nanos() % period.as_nanos(), 0);
+            let count = packets[id[3..].parse::<usize>().unwrap()];
+            // Cover a complete mixed-rate cycle. No catch-up frames or drift.
+            while at < wake + Duration::from_millis(600) {
+                recovered.push((at, count));
+                assert!(schedule.tick(epoch, at));
+                let next = schedule.deadline(Some(slot), epoch, at, at);
+                assert_eq!(next - at, period);
+                at = next;
+            }
+        }
+        let peak = |frames: &[(Instant, usize)]| {
+            frames
+                .iter()
+                .map(|(start, _)| {
+                    frames
+                        .iter()
+                        .filter(|(at, _)| *at >= *start && *at < *start + Duration::from_millis(4))
+                        .map(|(_, n)| n)
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap()
+        };
+        let old: Vec<_> = packets.iter().map(|n| (wake, *n)).collect();
+        assert_eq!(peak(&old), 24);
+        assert_eq!(peak(&recovered), 9);
+    }
+
+    #[test]
+    fn one_live_stream_stays_immediate_and_phase_changes_do_not_double_send() {
+        let epoch = Instant::now();
+        let period = Duration::from_millis(40);
+        let idle = DeviceStatus::default();
+        let live = DeviceStatus {
+            stream_period: Some(period),
+            ..Default::default()
+        };
+        let mut peers = HashMap::from([("a".to_owned(), live.clone()), ("b".to_owned(), idle)]);
+        let solo = SendSlot::for_stream("a", period, &peers);
+        assert_eq!(solo, None);
+        let mut schedule = SendSchedule::default();
+        assert_eq!(schedule.deadline(solo, epoch, epoch, epoch), epoch);
+        assert!(schedule.tick(epoch, epoch));
+        peers.insert("b".to_owned(), live);
+        let slot = SendSlot::for_stream("a", period, &peers).unwrap();
+        let at = schedule.deadline(Some(slot), epoch, epoch, epoch);
+        assert_eq!(at, epoch + Duration::from_millis(50));
+        // Tolerate normal scheduler jitter without walking the phase.
+        assert!(schedule.tick(epoch, at + Duration::from_millis(6)));
+        assert_eq!(schedule.deadline(Some(slot), epoch, at, at), at + period);
+        assert_eq!(schedule.deadline(None, epoch, at, at), at);
+    }
+
+    #[test]
+    fn same_rate_slots_sample_one_frame_time_even_after_a_late_wake() {
+        let epoch = Instant::now();
+        let period = Duration::from_millis(40);
+        let mut schedules = [10, 30].map(|ms| {
+            let mut schedule = SendSchedule::default();
+            let slot = SendSlot {
+                period,
+                phase: Duration::from_millis(ms),
+            };
+            let deadline = schedule.deadline(Some(slot), epoch, epoch, epoch);
+            assert_eq!(schedule.frame_start(), Some(epoch));
+            assert!(schedule.tick(epoch, deadline + Duration::from_millis(2)));
+            assert_eq!(schedule.frame_start(), Some(epoch + period));
+            schedule
+        });
+        let wake = epoch + Duration::from_millis(151);
+        for schedule in &mut schedules {
+            assert!(!schedule.tick(epoch, wake));
+            assert_eq!(schedule.frame_start(), Some(epoch + 4 * period));
+        }
+
+        let mut mixed = SendSchedule::default();
+        let mixed_slot = SendSlot {
+            period: Duration::from_millis(50),
+            phase: Duration::from_millis(13),
+        };
+        let at = mixed.deadline(Some(mixed_slot), epoch, wake, wake);
+        assert_eq!(at, epoch + Duration::from_millis(163));
+        assert_eq!(
+            mixed.frame_start(),
+            Some(epoch + Duration::from_millis(150))
+        );
+    }
+
+    #[test]
+    fn send_phase_never_offsets_the_shared_effect_or_transition_clock() {
+        let layer = Layer {
+            instance: String::new(),
+            look: Look::default(),
+            script: String::new(),
+            version: 0,
+            started: 0.75,
+            loop_s: None,
+            synced: true,
+        };
+        let ramp = Ramp {
+            from: 0.,
+            to: 1.,
+            started: 1.,
+            duration: 1.,
+        };
+        let epoch = Instant::now();
+        for phase in [10, 30] {
+            let slot = SendSlot {
+                period: Duration::from_millis(40),
+                phase: Duration::from_millis(phase),
+            };
+            let at = slot.after(epoch, epoch + Duration::from_secs(1));
+            let now = at.duration_since(epoch).as_secs_f64();
+            assert_eq!(layer.time(now), now);
+            assert!((ramp.value(now) - (now - 1.) as f32).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_playback_batch_has_one_shared_server_start() {
+        let engine = Engine::new(Arc::new(|_| None), Transitions::default());
+        let first = "42e5f69d-c156-46c6-9317-0d02676a6405";
+        let second = "b9760652-9d43-4004-af9a-7a11c20f65c2";
+        let start = engine.playback_start(Some(first));
+        assert_eq!(engine.playback_start(Some(first)), start);
+        assert!(engine.playback_start(Some(second)) >= start);
+        assert_eq!(engine.playback_starts.lock().unwrap().len(), 2);
+        let _ = engine.playback_start(Some("unbounded or malformed"));
+        assert_eq!(engine.playback_starts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn startup_counters_distinguish_render_attempts_from_local_udp() {
+        let mut stats = StartupStats::default();
+        stats.record(Duration::from_millis(15), false, TwinklySend::NoToken);
+        stats.record(Duration::from_millis(45), true, TwinklySend::Failed);
+        assert!(stats.first_local_send_ms.is_none());
+        stats.record(Duration::from_millis(70), false, TwinklySend::Sent);
+        stats.record(Duration::from_millis(98), false, TwinklySend::Sent);
+        assert_eq!(stats.first_local_send_ms, Some(70));
+        assert_eq!(stats.attempted_frames, 4);
+        assert_eq!(stats.locally_sent_frames, 2);
+        assert_eq!(stats.not_ready_frames, 1);
+        assert_eq!(stats.failed_frames, 1);
+        assert_eq!(stats.late_frames, 1);
+    }
+
+    #[test]
+    fn a_powered_off_controller_is_not_the_same_as_an_unreachable_controller() {
+        let mut status = DeviceStatus::default();
+        observe_mode(&mut status, Ok("movie"));
+        assert!(status.online);
+        assert_eq!(status.mode.as_deref(), Some("movie"));
+        observe_mode(&mut status, Err("unreachable"));
+        assert!(!status.online);
+        assert_eq!(status.mode, None);
+        assert_eq!(status.error.as_deref(), Some("unreachable"));
+        observe_mode(&mut status, Ok("off"));
+        assert!(status.online);
+        assert_eq!(status.mode.as_deref(), Some("off"));
+        assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn untouched_twinkly_is_read_without_control_and_external_on_after_off_is_detected() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let fake = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = fake.local_addr().unwrap();
+        fake.set_nonblocking(true).unwrap();
+
+        let external_mode = Arc::new(AtomicUsize::new(1));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let mode = external_mode.clone();
+            let writes = writes.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = fake.accept() else {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = String::new();
+                    let mut content_length = 0;
+                    {
+                        let mut reader = BufReader::new(&stream);
+                        if reader.read_line(&mut request).is_err() {
+                            continue;
+                        }
+                        let mut header = String::new();
+                        while reader.read_line(&mut header).is_ok_and(|n| n > 0) {
+                            if header == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = header.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                            header.clear();
+                        }
+                        if reader.read_exact(&mut vec![0; content_length]).is_err() {
+                            continue;
+                        }
+                    }
+                    let body = if request.starts_with("POST /xled/v1/login ") {
+                        r#"{"authentication_token":"AAAAAAAAAAA=","code":1000}"#
+                    } else if request.starts_with("POST /xled/v1/verify ") {
+                        r#"{"code":1000}"#
+                    } else if request.starts_with("GET /xled/v1/gestalt ") {
+                        r#"{"number_of_led":10,"code":1000}"#
+                    } else if request.starts_with("GET /xled/v1/led/mode ") {
+                        if mode.load(Ordering::Relaxed) == 1 {
+                            r#"{"mode":"movie","code":1000}"#
+                        } else {
+                            r#"{"mode":"off","code":1000}"#
+                        }
+                    } else {
+                        writes.fetch_add(1, Ordering::Relaxed);
+                        r#"{"code":1000}"#
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            })
+        };
+        let device = crate::app::new_device("test", &addr.to_string(), true, DeviceKind::Twinkly);
+        let control = Arc::new(Control {
+            recorder: playback::Recorder::default(),
+            state: Mutex::new(ControlState::default()),
+            wake: Condvar::new(),
+            token: Mutex::new(None),
+            uploaded: Mutex::new(None),
+            movie_failed: Mutex::new(None),
+        });
+        let status = Arc::new(RwLock::new(HashMap::from([(
+            device.id.clone(),
+            DeviceStatus::default(),
+        )])));
+        let worker = {
+            let control = control.clone();
+            let status = status.clone();
+            thread::spawn(move || run_control(device, control, status))
+        };
+        let wait_for = |wanted: &str, timeout: Duration| {
+            let started = Instant::now();
+            loop {
+                let matches = {
+                    let status = status.read().unwrap();
+                    let seen = &status["test"];
+                    seen.online && seen.mode.as_deref() == Some(wanted)
+                };
+                if matches {
+                    return true;
+                }
+                if started.elapsed() >= timeout {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let startup_observed = wait_for("movie", Duration::from_secs(4));
+        // The fake is already off by the time Glimmer requests Off. This
+        // puts the worker into applied Off without writing any mode.
+        external_mode.store(0, Ordering::Relaxed);
+        control.desire(Desired::Off);
+        let off_observed = wait_for("off", Duration::from_secs(4));
+        external_mode.store(1, Ordering::Relaxed);
+        let external_on_observed = wait_for("movie", Duration::from_secs(9));
+        control.update(|s| {
+            s.device = Some(crate::app::new_device(
+                "test",
+                &addr.to_string(),
+                true,
+                DeviceKind::Twinkly,
+            ))
+        });
+        thread::sleep(Duration::from_millis(100));
+        control.update(|s| s.stop = true);
+        worker.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(
+            startup_observed,
+            "external light mode should be read at startup"
+        );
+        assert!(off_observed, "an off controller is still online");
+        assert!(
+            external_on_observed,
+            "idle polling should see a later external change"
+        );
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            0,
+            "observing never controls the light"
+        );
+    }
+
+    #[test]
+    fn observes_lifx_power_without_sending_a_power_command() {
+        use device::lifx::{GET_COLOR, GET_VERSION, LIGHT_STATE, Message, STATE_VERSION};
+        use std::net::UdpSocket;
+
+        let fake = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        fake.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let addr = fake.local_addr().unwrap();
+        let serial = [0xd0, 0x73, 0xd5, 1, 2, 3, 0, 0];
+        let server = thread::spawn(move || {
+            let mut input = [0; 128];
+            for (expected, response, power) in [
+                (GET_VERSION, STATE_VERSION, 0u16),
+                (GET_COLOR, LIGHT_STATE, 65535),
+                (GET_COLOR, LIGHT_STATE, 0),
+            ] {
+                let (n, peer) = fake.recv_from(&mut input).unwrap();
+                let request = Message::parse(&input[..n]).unwrap();
+                assert_eq!(request.kind, expected);
+                if expected == GET_COLOR {
+                    assert_eq!(request.target, serial);
+                }
+                let mut packet = [0u8; 48];
+                packet[0..2].copy_from_slice(&48u16.to_le_bytes());
+                packet[2..4].copy_from_slice(&0x1400u16.to_le_bytes());
+                packet[4..8].copy_from_slice(&request.source.to_le_bytes());
+                packet[8..16].copy_from_slice(&serial);
+                packet[32..34].copy_from_slice(&response.to_le_bytes());
+                packet[46..48].copy_from_slice(&power.to_le_bytes());
+                fake.send_to(&packet, peer).unwrap();
+            }
+        });
+        let mut client = device::lifx::Client::new(&addr.to_string()).ok();
+        let target = Arc::new(Mutex::new(None));
+        let status = Arc::new(RwLock::new(HashMap::from([(
+            "test".to_owned(),
+            DeviceStatus::default(),
+        )])));
+        check_lifx(&mut client, &target, &status, "test");
+        let first = status.read().unwrap()["test"].clone();
+        check_lifx(&mut client, &target, &status, "test");
+        let second = status.read().unwrap()["test"].clone();
+        server.join().unwrap();
+        assert!(first.online && second.online);
+        assert_eq!(first.mode.as_deref(), Some("on"));
+        assert_eq!(second.mode.as_deref(), Some("off"));
+    }
 
     #[test]
     fn movie_ids_look_like_uuids() {

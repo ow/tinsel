@@ -36,6 +36,7 @@ export function startFakeTwinkly({
   rgbw = true,
   udpPort = 7777,
   layout = "curtain",
+  host = "127.0.0.1",
 } = {}) {
   const token = Buffer.from("fakefake").toString("base64");
   const state = {
@@ -124,7 +125,7 @@ export function startFakeTwinkly({
       res.end("This URI does not exist");
     });
   });
-  server.listen(port, "127.0.0.1");
+  server.listen(port, host);
   const udp = dgram.createSocket("udp4");
   udp.on("message", (msg) => {
     if (msg[0] === 3 && msg.subarray(1, 9).toString() === "fakefake") {
@@ -132,7 +133,7 @@ export function startFakeTwinkly({
       state.lastFrame = msg.subarray(12);
     }
   });
-  udp.bind(udpPort, "127.0.0.1");
+  udp.bind(udpPort, host);
   return {
     state,
     close: () => {

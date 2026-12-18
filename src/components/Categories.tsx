@@ -102,11 +102,13 @@ export function CategoryGrid({
 
 export function CategoryChips({
   groups,
+  facets = [],
   value,
   onChange,
   all = true,
 }: {
   groups: (readonly [string, readonly unknown[]])[];
+  facets?: readonly (readonly [string, number])[];
   value: string;
   onChange: (c: string) => void;
   all?: boolean;
@@ -115,6 +117,7 @@ export function CategoryChips({
     ...(all
       ? [["All", groups.reduce((n, [, s]) => n + s.length, 0)] as const]
       : []),
+    ...facets,
     ...groups.map(([c, s]) => [c, s.length] as const),
   ];
   return (
@@ -122,6 +125,7 @@ export function CategoryChips({
       {options.map(([c, n]) => (
         <button
           key={c}
+          aria-pressed={value === c}
           onClick={() => onChange(c)}
           className={cx(
             "shrink-0 rounded-full px-3.5 py-1.5 text-[13px] font-medium ring-1 transition",

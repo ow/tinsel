@@ -46,17 +46,43 @@ impl Sender {
         Ok(Self { socket })
     }
 
-    pub fn send(&self, token: &[u8; 8], frame: &[u8]) -> std::io::Result<()> {
-        for packet in packets(token, frame) {
-            self.socket.send(&packet)?;
-        }
-        Ok(())
+    /// Return the locally accepted packet count even on a partial frame.
+    pub fn send(&self, token: &[u8; 8], frame: &[u8]) -> Result<usize, (usize, std::io::Error)> {
+        transmit(packets(token, frame), |packet| self.socket.send(packet))
     }
+}
+
+fn transmit(
+    datagrams: Vec<Vec<u8>>,
+    mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
+) -> Result<usize, (usize, std::io::Error)> {
+    for (sent, packet) in datagrams.iter().enumerate() {
+        if send(packet).map_err(|e| (sent, e))? != packet.len() {
+            return Err((sent, std::io::ErrorKind::WriteZero.into()));
+        }
+    }
+    Ok(datagrams.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_fragment_failure_preserves_first_local_send() {
+        let mut attempts = 0;
+        let (sent, error) = transmit(packets(&[0; 8], &[0; 2200]), |packet| {
+            attempts += 1;
+            if attempts == 2 {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(packet.len())
+            }
+        })
+        .unwrap_err();
+        assert_eq!((attempts, sent), (2, 1));
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
 
     #[test]
     fn fragments_large_frames() {

@@ -184,12 +184,19 @@ fn enabled(p: &Playlist) -> Vec<(usize, PlaylistEntry)> {
         .collect()
 }
 
+/// A mapped space is a playback group of its own, independent of the
+/// manual group setting on its fixtures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaybackGroup {
+    Manual(u8),
+    Map(String),
+}
+
 /// A fixture playing a playlist (kept in memory: a restart starts afresh).
 #[derive(Clone)]
 pub struct Run {
     pub playlist: String,
-    /// The light group playing it (`Fixture::group`).
-    pub group: u8,
+    pub group: PlaybackGroup,
     /// The enabled entries when the order was made, to notice edits.
     entries: Vec<(usize, PlaylistEntry)>,
     shuffle: bool,
@@ -207,7 +214,7 @@ impl Run {
         }
         Some(Self {
             playlist: playlist.id.clone(),
-            group: 0,
+            group: PlaybackGroup::Manual(0),
             seq: cycle(entries.len(), playlist.shuffle, None, rng),
             entries,
             shuffle: playlist.shuffle,
@@ -257,7 +264,7 @@ impl Run {
             return match Self::start(playlist, rng) {
                 Some(run) => {
                     *self = Self {
-                        group: self.group,
+                        group: self.group.clone(),
                         ..run
                     };
                     true
@@ -304,6 +311,13 @@ impl Run {
         self.started = Instant::now();
         self.started_ms = now_ms();
         true
+    }
+
+    pub fn diagnostic_entry(&self) -> Option<crate::playback::Entry> {
+        Some(crate::playback::Entry {
+            index: self.index()?,
+            started_at_ms: self.started_ms,
+        })
     }
 
     /// What the UI shows about the playing entry.

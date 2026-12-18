@@ -15,6 +15,7 @@ import {
   Lightbulb,
   ListMusic,
   LogOut,
+  Map,
   Settings,
   WifiOff,
 } from "lucide-react";
@@ -27,6 +28,7 @@ import { EffectsPage } from "./pages/Effects";
 import { PlaylistPage, PlaylistsPage } from "./pages/Playlists";
 import { AiPlaylistPage } from "./pages/AiPlaylist";
 import { LightSettingsPage } from "./pages/LightSettings";
+import { MapPage, MapsPage } from "./pages/Maps";
 import { SettingsPage } from "./pages/Settings";
 import "./styles.css";
 
@@ -117,6 +119,12 @@ function Shell({ children, user }: { children: ReactNode; user: string }) {
       icon: ListMusic,
       active: path.startsWith("/playlists"),
     },
+    {
+      to: "/maps",
+      label: "Maps",
+      icon: Map,
+      active: path.startsWith("/maps"),
+    },
   ];
   return (
     <div className="min-h-dvh pb-24 md:pb-10">
@@ -186,7 +194,7 @@ function Shell({ children, user }: { children: ReactNode; user: string }) {
         </div>
       </header>
       <main className="mx-auto max-w-6xl px-4 pt-6">{children}</main>
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-line/60 bg-ink/85 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl md:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-line/60 bg-ink/85 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl md:hidden">
         {nav.map((n) => (
           <Link
             key={n.to}
@@ -233,7 +241,9 @@ function SignIn({ auth }: { auth: AuthStatus }) {
           {auth.oidc && (
             <a href="/auth/login" className="block">
               <Button variant="primary" className="w-full">
-                Sign in with passkey
+                {auth.tailscaleLogin
+                  ? "Continue with Tailscale"
+                  : "Sign in with passkey"}
               </Button>
             </a>
           )}
@@ -278,6 +288,9 @@ function Pages() {
   if (parts[0] === "playlists" && parts[1])
     return <PlaylistPage key={parts[1]} id={parts[1]} />;
   if (parts[0] === "playlists") return <PlaylistsPage />;
+  if (parts[0] === "maps" && parts[1])
+    return <MapPage key={parts[1]} id={parts[1]} />;
+  if (parts[0] === "maps") return <MapsPage />;
   return <LightsPage />;
 }
 

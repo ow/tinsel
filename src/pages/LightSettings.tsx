@@ -200,7 +200,9 @@ function LedSettings({ fixture }: { fixture: Fixture }) {
                   value: "device",
                   label: lifx
                     ? "The bulb's zones"
-                    : "Mapped in the Twinkly app",
+                    : device && state.mapped.includes(device.id)
+                      ? "Its place in the map"
+                      : "Mapped in the Twinkly app",
                 },
                 { value: "along", label: "Along its length" },
                 { value: "linear", label: "A straight line" },

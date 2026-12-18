@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Crosshair,
+  Download,
   Merge,
   RefreshCw,
   Scissors,
@@ -9,13 +10,21 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import {
+  api,
   del,
   post,
   put,
+  type AppState,
   type Device,
   type DeviceKind,
   type DeviceStatus,
+  type DiscoveredDevice,
 } from "../api";
+import {
+  addDiscoveredDevices,
+  discoveryModel,
+  discoveryName,
+} from "../discovery";
 import { StringMap } from "../components/StringMap";
 import {
   LIGHT_COLORS,
@@ -53,26 +62,149 @@ export function AddDevice({
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
-  const { reload } = useApp();
+  const { state, reload } = useApp();
   const { run, busy } = useAction();
   const [name, setName] = useState("");
   const [ip, setIp] = useState("");
   const [kind, setKind] = useState<DeviceKind>("twinkly");
+  const [found, setFound] = useState<DiscoveredDevice[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [saved, setSaved] = useState<Record<string, Device>>({});
+  const [issues, setIssues] = useState<Record<string, string>>({});
+  const [discovering, setDiscovering] = useState(false);
+  const [scanned, setScanned] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const [batchStatus, setBatchStatus] = useState("");
+  const registered = new Map(
+    [...state.devices, ...Object.values(saved)].map((d) => [d.ip, d]),
+  );
+  const available = found.filter((d) => !registered.has(d.ip));
+  const existing = found.filter((d) => registered.has(d.ip));
+  const batch = available.filter((d) => selected.has(d.ip));
+  const allSelected = available.length > 0 && batch.length === available.length;
+
+  const discover = async () => {
+    setDiscovering(true);
+    setBatchStatus("");
+    setProblem(undefined);
+    try {
+      const { devices } = await api<{ devices: DiscoveredDevice[] }>(
+        "/devices/discover",
+      );
+      const rows = [...new Map(devices.map((d) => [d.ip, d])).values()].sort(
+        (a, b) =>
+          discoveryName(a).localeCompare(discoveryName(b)) ||
+          a.ip.localeCompare(b.ip, undefined, { numeric: true }),
+      );
+      setFound(rows);
+      setSelected(
+        (prior) =>
+          new Set(rows.filter((d) => prior.has(d.ip)).map((d) => d.ip)),
+      );
+      setScanned(true);
+    } catch (error) {
+      setProblem(
+        error instanceof Error ? error.message : "Couldn’t scan for lights.",
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const addSelected = async () => {
+    if (!batch.length || adding) return;
+    setAdding(true);
+    setProblem(undefined);
+    setIssues({});
+    setBatchStatus("");
+    let registeredCount = 0;
+    try {
+      await addDiscoveredDevices(
+        batch,
+        () => api<AppState>("/state"),
+        (name, ip) => post<Device>("/devices", { name, ip, kind: "twinkly" }),
+        (result) => {
+          if ("error" in result) {
+            setIssues((before) => ({ ...before, [result.ip]: result.error }));
+            return;
+          }
+          registeredCount++;
+          setSaved((before) => ({ ...before, [result.ip]: result.device }));
+          setSelected(
+            (before) => new Set([...before].filter((ip) => ip !== result.ip)),
+          );
+          const warning = result.warning;
+          if (warning)
+            setIssues((before) => ({ ...before, [result.ip]: warning }));
+        },
+      );
+      setBatchStatus(
+        `${registeredCount} of ${batch.length} selected ${batch.length === 1 ? "light is" : "lights are"} in Glimmer.`,
+      );
+    } catch (error) {
+      setProblem(
+        error instanceof Error
+          ? error.message
+          : "Couldn’t verify which lights were added.",
+      );
+    } finally {
+      try {
+        await reload();
+      } finally {
+        setAdding(false);
+      }
+    }
+  };
+
+  const deviceDetails = (d: DiscoveredDevice, savedName?: string) => {
+    const title = savedName ?? discoveryName(d);
+    const model = discoveryModel(d);
+    const specs = [
+      title === model ? null : model,
+      d.leds ? `${d.leds} LEDs` : null,
+      found.filter((row) => discoveryName(row) === discoveryName(d)).length > 1
+        ? `Address ends in .${d.ip.split(".").at(-1)}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <span className="min-w-0 break-words">
+        <span className="block font-medium">{title}</span>
+        {specs && <span className="block text-xs text-muted">{specs}</span>}
+        {issues[d.ip] && (
+          <span className="mt-1 block text-xs text-glow">{issues[d.ip]}</span>
+        )}
+      </span>
+    );
+  };
+
   return (
     <Dialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(value) => {
+        if (adding) return;
+        if (!value) {
+          setSaved({});
+          setSelected(new Set());
+          setIssues({});
+          setBatchStatus("");
+        }
+        onOpenChange(value);
+      }}
       title="Add a device"
       description={
         kind === "lifx"
-          ? "Find the bulb's IP address in the LIFX app or your router, and give it a fixed address."
-          : "Find the string's IP address in the Twinkly app (device settings). Give it a fixed address in your router."
+          ? "Find the bulb’s address in the LIFX app or your router."
+          : "Find Twinkly lights already on Wi-Fi, or enter an address manually."
       }
     >
       <form
         className="space-y-4"
         onSubmit={async (e) => {
           e.preventDefault();
+          if (adding || discovering || !name.trim() || !ip.trim()) return;
           const ok = await run(
             () => post("/devices", { name, ip, kind }),
             "Device added",
@@ -89,13 +221,137 @@ export function AddDevice({
           <Select
             label="Device type"
             value={kind}
-            onChange={(v) => setKind(v as DeviceKind)}
+            onChange={(v) => {
+              if (!adding) setKind(v as DeviceKind);
+            }}
             options={[
               { value: "twinkly", label: "Twinkly string" },
               { value: "lifx", label: "LIFX bulb" },
             ]}
           />
         </Field>
+        {kind === "twinkly" && (
+          <fieldset
+            className="space-y-3 rounded-xl bg-raised p-3 ring-1 ring-line"
+            disabled={busy || adding || discovering}
+          >
+            <legend className="sr-only">Find lights</legend>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-semibold">Find lights</span>
+              <Button
+                type="button"
+                variant="subtle"
+                size="sm"
+                onClick={discover}
+              >
+                {discovering
+                  ? "Scanning…"
+                  : scanned
+                    ? "Scan again"
+                    : "Scan network"}
+              </Button>
+            </div>
+            <div
+              role="status"
+              className={batchStatus ? "text-sm text-soft" : "sr-only"}
+            >
+              {batchStatus}
+            </div>
+            {problem && (
+              <p role="alert" className="text-sm text-bad">
+                {problem}
+              </p>
+            )}
+            {scanned && !found.length && !discovering && !problem && (
+              <p className="text-sm text-muted">
+                No Twinkly lights found. Check that they’re powered on and on
+                the same network as the server.
+              </p>
+            )}
+            {available.length > 0 && (
+              <>
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs font-medium text-muted">
+                    Found on your network
+                  </p>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setSelected(
+                        allSelected
+                          ? new Set()
+                          : new Set(available.map((d) => d.ip)),
+                      )
+                    }
+                  >
+                    {allSelected ? "Deselect all" : "Select all"}
+                  </Button>
+                </div>
+                <ul className="max-h-[40dvh] divide-y divide-line overflow-y-auto rounded-xl bg-panel px-3 ring-1 ring-line overscroll-contain">
+                  {available.map((d) => (
+                    <li key={d.ip}>
+                      <label className="flex min-h-12 cursor-pointer items-center gap-3 py-2 text-sm">
+                        <input
+                          type="checkbox"
+                          className="size-4 shrink-0 accent-glow"
+                          checked={selected.has(d.ip)}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setSelected((before) => {
+                              const after = new Set(before);
+                              if (checked) after.add(d.ip);
+                              else after.delete(d.ip);
+                              return after;
+                            });
+                          }}
+                        />
+                        {deviceDetails(d)}
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+                <Button
+                  type="button"
+                  variant="primary"
+                  className="w-full"
+                  onClick={addSelected}
+                  disabled={!batch.length || adding}
+                >
+                  {adding
+                    ? "Adding lights…"
+                    : batch.length
+                      ? `Add selected (${batch.length})`
+                      : "Add selected"}
+                </Button>
+              </>
+            )}
+            {existing.length > 0 && (
+              <div>
+                <p className="text-xs font-medium text-muted">
+                  Already in Glimmer
+                </p>
+                <ul className="mt-2 divide-y divide-line">
+                  {existing.map((d) => (
+                    <li
+                      className="flex min-h-11 items-center gap-3 py-2 text-sm"
+                      key={d.ip}
+                    >
+                      <span aria-hidden="true" className="text-muted">
+                        ✓
+                      </span>
+                      {deviceDetails(d, registered.get(d.ip)?.name)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </fieldset>
+        )}
+        <div className="border-t border-line pt-3 text-xs font-medium text-muted">
+          Add manually
+        </div>
         <Field label="Name" hint="Also the light's MQTT id in homectl.">
           <Input
             value={name}
@@ -115,7 +371,7 @@ export function AddDevice({
         <Button
           variant="primary"
           className="w-full"
-          disabled={busy || !name.trim() || !ip.trim()}
+          disabled={busy || discovering || adding || !name.trim() || !ip.trim()}
         >
           {busy ? "Contacting the device…" : "Add"}
         </Button>
@@ -220,9 +476,13 @@ export function StringSettings({
             <Stat label="Reachable" value={status.online ? "Yes" : "No"} />
             <Stat label="Mode" value={status.mode ?? "–"} />
             <Stat
-              label="Frame rate"
+              label={lifx ? "Frame rate" : "Rendered / sent locally"}
               value={
-                status.output === "live" ? `${status.fps.toFixed(1)} fps` : "–"
+                status.output !== "live"
+                  ? "–"
+                  : lifx
+                    ? `${status.fps.toFixed(1)} fps`
+                    : `${status.fps.toFixed(1)} / ${status.localFps?.toFixed(1) ?? "–"} fps`
               }
             />
             <Stat label="Late frames" value={status.lateFrames} />
@@ -232,6 +492,59 @@ export function StringSettings({
               <Stat label="Movie" value={status.movie ?? "–"} />
             )}
           </div>
+        )}
+        {device.enabled && !lifx && status?.localFps !== undefined && (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+            <p className="text-muted">
+              Last 7,200 live frames, including packet counts and timing. Local
+              sends don’t confirm delivery.
+            </p>
+            <a
+              href={`/api/devices/${encodeURIComponent(device.id)}/playback`}
+              download={`${device.id}-playback.json`}
+              className="inline-flex items-center gap-2 font-medium text-glow hover:underline"
+            >
+              <Download size={16} /> Download playback trace
+            </a>
+          </div>
+        )}
+        {device.enabled && status?.startup && (
+          <Section title="Last playback start">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+              <Stat
+                label="Shared start tick"
+                value={status.startup.startTickMs}
+              />
+              <Stat
+                label="First local UDP send"
+                value={
+                  status.startup.firstLocalSendMs === null
+                    ? "None yet"
+                    : `${status.startup.firstLocalSendMs} ms after start`
+                }
+              />
+              <Stat
+                label="Rendered frames"
+                value={status.startup.attemptedFrames}
+              />
+              <Stat
+                label="Sent locally"
+                value={status.startup.locallySentFrames}
+              />
+              <Stat
+                label="No token or socket / failed"
+                value={`${status.startup.notReadyFrames} / ${status.startup.failedFrames}`}
+              />
+              <Stat
+                label="Late render ticks"
+                value={status.startup.lateFrames}
+              />
+            </div>
+            <p className="mt-3 text-sm text-muted">
+              First 20 seconds only. Compare lights with the same start tick. A
+              local send does not mean the controller received or displayed it.
+            </p>
+          </Section>
         )}
         {status?.error && device.enabled && (
           <p className="flex items-start gap-2 rounded-xl bg-bad/10 px-4 py-3 text-sm text-bad">
@@ -244,9 +557,23 @@ export function StringSettings({
           title={lifx ? "Lights on this device" : "Lights on this string"}
           action={
             device.ledCount > 0 && (
-              <Button size="sm" onClick={() => setSplitting(true)}>
-                <Scissors size={14} /> Split off a part
-              </Button>
+              <div className="flex items-center gap-2">
+                {device.enabled && (
+                  <Button
+                    size="sm"
+                    onClick={() =>
+                      void post(`/devices/${device.id}/identify`, {
+                        flash: true,
+                      }).catch(() => {})
+                    }
+                  >
+                    Identify
+                  </Button>
+                )}
+                <Button size="sm" onClick={() => setSplitting(true)}>
+                  <Scissors size={14} /> Split off a part
+                </Button>
+              </div>
             )
           }
         >

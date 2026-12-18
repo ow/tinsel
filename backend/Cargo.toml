@@ -12,6 +12,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std", "no
 chrono-tz = "=0.10.4"
 futures-util = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "jpeg"] }
+nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 rand = "=0.10.4"
 rquickjs = "=0.15.0"
 rumqttc = { version = "=0.25.1", default-features = false }
@@ -25,6 +26,9 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 ureq = { version = "=3.5.2", features = ["json"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
 
 [dev-dependencies]
 http-body-util = "=0.1.5"

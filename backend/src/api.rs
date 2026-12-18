@@ -6,8 +6,9 @@ use crate::{
     db,
     engine::Command,
     model::{
-        Device, Fixture, FixtureState, Look, MAX_GROUP, Playlist, PlaylistEntry, Preset,
-        ScriptKind, ScriptSource, Season, Settings, Slot, TransitionChoice, TransitionSpec, slug,
+        Device, Fixture, FixtureState, LedFix, Look, MAX_GROUP, MapDevice, Playlist, PlaylistEntry,
+        Preset, ScriptKind, ScriptSource, Season, Settings, Slot, SpaceMap, TransitionChoice,
+        TransitionSpec, slug,
     },
     playlist, proposals,
     script::Scripts,
@@ -18,7 +19,7 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,10 +33,13 @@ pub fn routes() -> Router<Server> {
         .route("/api/settings", get(settings).put(update_settings))
         .route("/api/settings/follow", post(follow_all))
         .route("/api/devices", post(create_device))
+        .route("/api/devices/discover", get(discover_devices))
+        .route("/api/devices/onboard", post(onboard_device))
         .route(
             "/api/devices/{id}",
             put(update_device).delete(delete_device),
         )
+        .route("/api/devices/{id}/playback", get(playback))
         .route("/api/devices/{id}/refresh", post(refresh_device))
         .route("/api/devices/{id}/identify", post(identify))
         .route("/api/devices/{id}/clear-movies", post(clear_movies))
@@ -78,6 +82,16 @@ pub fn routes() -> Router<Server> {
             "/api/images",
             post(upload_image).layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024)),
         )
+        .route("/api/maps", get(list_maps).post(create_map))
+        .route(
+            "/api/maps/{id}",
+            get(get_map).put(update_map).delete(delete_map),
+        )
+        .route("/api/maps/{id}/scan", post(start_scan).delete(stop_scan))
+        .route("/api/maps/{id}/scan/{scan}/begin", post(begin_scan))
+        .route("/api/maps/{id}/views", post(add_view))
+        .route("/api/maps/{id}/views/{view}", delete(delete_view))
+        .route("/api/maps/{id}/quality", post(show_quality))
         .route("/api/docs/effects", get(effect_docs))
 }
 
@@ -112,6 +126,13 @@ async fn state(State(s): S, headers: HeaderMap) -> Result<Response> {
             .collect();
         json!({
             "user": user,
+            "mapPlaylistSync": true,
+            // Strings whose lights are laid out by a map that is in use.
+            "mapped": devices
+                .iter()
+                .filter(|d| d.space.is_some())
+                .map(|d| &d.id)
+                .collect::<Vec<_>>(),
             "devices": devices,
             "fixtures": fixtures,
             "presets": db::presets(&db)?,
@@ -128,6 +149,26 @@ async fn state(State(s): S, headers: HeaderMap) -> Result<Response> {
             .headers_mut()
             .insert(axum::http::header::SET_COOKIE, c);
     }
+    Ok(response)
+}
+
+// The full per-frame trace is opt-in. Never send it with state or a websocket update.
+async fn playback(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Result<Response> {
+    s.user(&headers)?;
+    let recorder = s
+        .app
+        .engine
+        .recorder(&id)
+        .ok_or_else(|| ApiError::not_found("Live controller"))?;
+    let mut response = blocking(move || {
+        let snapshot = recorder.snapshot(id);
+        Ok(Json(snapshot).into_response())
+    })
+    .await?;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
     Ok(response)
 }
 
@@ -174,6 +215,19 @@ struct NewDevice {
     ip: String,
     #[serde(default)]
     kind: crate::model::DeviceKind,
+}
+
+/// A request to put a freshly-reset device onto the caller's Wi-Fi without the
+/// Twinkly app. The device must be in AP mode (its `Twinkly_xxxx` access point,
+/// static IP 192.168.4.1 — the caller's machine must be joined to that AP).
+#[derive(Deserialize)]
+struct OnboardRequest {
+    ssid: String,
+    #[serde(default)]
+    password: String,
+    /// The device to reach. Defaults to the AP-mode static IP 192.168.4.1.
+    #[serde(default)]
+    ip: Option<String>,
 }
 
 fn valid_ip(ip: &str) -> std::result::Result<(), String> {
@@ -229,6 +283,45 @@ async fn create_device(
             )))
         }
     }
+}
+
+/// Browse the network for Twinkly devices (UDP discovery on port 5555) so the
+/// "Add a device" screen can offer them instead of a hand-typed IP.
+async fn discover_devices(State(s): S, headers: HeaderMap) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let found = blocking(crate::device::discover_default).await?;
+    // Best-effort: read each device's product + LED count so the UI can show
+    // "Twinkly Plus · 1000 LEDs" instead of a bare IP.
+    let found = blocking(move || crate::device::discovery::enrich(found)).await?;
+    Ok(Json(json!({ "devices": found })))
+}
+
+/// Put a freshly-reset device onto the caller's Wi-Fi *without the Twinkly app*.
+/// The device must be in AP mode; this sends the RC4-encrypted credentials and
+/// returns once the device accepts them. The UI then presses Discover to find
+/// the device on the home network and add it.
+async fn onboard_device(
+    State(s): S,
+    headers: HeaderMap,
+    Json(body): Json<OnboardRequest>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    if body.ssid.trim().is_empty() {
+        return Err(ApiError::bad("Enter your Wi-Fi name."));
+    }
+    let ip = body.ip.clone().unwrap_or_else(|| "192.168.4.1".to_string());
+    valid_ip(&ip)?;
+    let ssid = body.ssid.trim().to_string();
+    let message_ip = ip.clone();
+    let message_ssid = ssid.clone();
+    let password = body.password.clone();
+    blocking(move || crate::device::Client::new(&ip).onboard(&ssid, &password)).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": format!(
+            "Credentials sent to {message_ip}. It should join {message_ssid} shortly — press Discover to find it."
+        ),
+    })))
 }
 
 async fn update_device(
@@ -304,9 +397,15 @@ async fn refresh_device(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Identify {
     start: Option<usize>,
     count: Option<usize>,
+    /// Quick one-tap identify: lights the whole string bright red briefly.
+    #[serde(default)]
+    flash: bool,
+    color: Option<[f32; 3]>,
+    duration_ms: Option<u64>,
 }
 
 async fn identify(
@@ -316,10 +415,26 @@ async fn identify(
     Json(body): Json<Identify>,
 ) -> Result<Json<Value>> {
     s.user(&headers)?;
-    let range = body
-        .start
-        .map(|start| (start, body.count.unwrap_or(1).max(1)));
-    s.app.engine.send(&id, Command::Identify(range));
+    let spec = if body.flash {
+        Some(crate::engine::IdentifySpec {
+            start: 0,
+            count: usize::MAX,
+            color: body.color.unwrap_or([1.0, 0.0, 0.0]),
+            duration: std::time::Duration::from_millis(
+                body.duration_ms.unwrap_or(2500).clamp(300, 15_000),
+            ),
+        })
+    } else {
+        body.start.map(|start| crate::engine::IdentifySpec {
+            start,
+            count: body.count.unwrap_or(1).max(1),
+            color: body.color.unwrap_or([1.0, 1.0, 1.0]),
+            duration: std::time::Duration::from_millis(
+                body.duration_ms.unwrap_or(120_000).clamp(300, 120_000),
+            ),
+        })
+    };
+    s.app.engine.send(&id, Command::Identify(spec));
     Ok(Json(json!({})))
 }
 
@@ -1449,6 +1564,584 @@ async fn upload_image(
     .await?;
     s.app.changed();
     Ok(Json(info))
+}
+
+// ---- Maps: several strings in one space ----------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewMap {
+    name: String,
+    device_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MapEdit {
+    name: Option<String>,
+    /// Whether the lights use the map.
+    applied: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct ScanOptions {
+    /// How bright the strings show the scan's colours, 8..255.
+    brightness: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct QualityRequest {
+    on: bool,
+    brightness: Option<u8>,
+}
+
+/// How bright the strings show a scan unless told otherwise: well short of
+/// full, which washes out to white on a phone's camera at night.
+const SCAN_BRIGHTNESS: u8 = 90;
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn load_map(app: &crate::app::App, id: &str) -> std::result::Result<SpaceMap, String> {
+    let db = app.db()?;
+    db::map(&db, id)?.ok_or_else(|| "The map was deleted".to_string())
+}
+
+/// How many LEDs of a map are known each way.
+fn fix_counts(map: &SpaceMap) -> Value {
+    let count = |fix: LedFix| map.leds.iter().filter(|l| l.fix == fix).count();
+    json!({
+        "crossed": count(LedFix::Crossed),
+        "ray": count(LedFix::Ray),
+        "between": count(LedFix::Between),
+        "flat": count(LedFix::Flat),
+        "unknown": count(LedFix::Unknown),
+    })
+}
+
+fn map_summary(map: &SpaceMap) -> Value {
+    json!({
+        "id": map.id,
+        "name": map.name,
+        "devices": map.devices,
+        "ledCount": map.led_count(),
+        "views": map.views.len(),
+        "counts": fix_counts(map),
+        "applied": map.applied,
+        "updated": map.updated,
+    })
+}
+
+/// A map for the UI: every LED as `[x, y, z, confidence, fix, views]` (a
+/// few thousand of them, so kept short), and the views without their
+/// sightings.
+fn map_detail(map: &SpaceMap) -> Value {
+    let round = |v: f32| (v * 10000.0).round() / 10000.0;
+    let leds: Vec<Value> = map
+        .leds
+        .iter()
+        .map(|l| {
+            json!([
+                round(l.at[0]),
+                round(l.at[1]),
+                round(l.at[2]),
+                (l.confidence * 100.0).round() / 100.0,
+                l.fix,
+                l.views
+            ])
+        })
+        .collect();
+    let views: Vec<Value> = map
+        .views
+        .iter()
+        .map(|v| {
+            json!({
+                "id": v.id,
+                "created": v.created,
+                "width": v.width,
+                "height": v.height,
+                "seen": v.sightings.len(),
+                "agreed": v.agreed,
+                "drift": v.drift,
+                "washedOut": v.washed_out,
+                "position": v.position,
+                "forward": v.forward,
+            })
+        })
+        .collect();
+    let mut out = map_summary(map);
+    out["leds"] = json!(leds);
+    out["views"] = json!(views);
+    out["fieldOfView"] = json!(map.field_of_view);
+    out["error"] = json!(map.error);
+    out["spanM"] = json!(map.span_m);
+    out["world"] = json!(map.world);
+    out["problem"] = json!(map.problem);
+    out
+}
+
+async fn list_maps(State(s): S, headers: HeaderMap) -> Result<Json<Vec<Value>>> {
+    s.user(&headers)?;
+    let db = s.app.db()?;
+    Ok(Json(db::maps(&db)?.iter().map(map_summary).collect()))
+}
+
+async fn get_map(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let db = s.app.db()?;
+    let map = db::map(&db, &id)?.ok_or_else(|| ApiError::not_found("The map"))?;
+    Ok(Json(map_detail(&map)))
+}
+
+async fn create_map(
+    State(s): S,
+    headers: HeaderMap,
+    Json(body): Json<NewMap>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad("Give the map a name."));
+    }
+    let app = s.app.clone();
+    let map = blocking(move || {
+        let devices = db::devices(&*app.db()?)?;
+        let mut picked = Vec::new();
+        for id in &body.device_ids {
+            let d = devices
+                .iter()
+                .find(|d| &d.id == id)
+                .ok_or_else(|| format!("There is no device {id}."))?;
+            if d.kind != crate::model::DeviceKind::Twinkly {
+                return Err(format!("{} is not a Twinkly string.", d.name));
+            }
+            if d.led_count == 0 {
+                return Err(format!("{} hasn't been read yet.", d.name));
+            }
+            if picked.iter().any(|p: &MapDevice| p.device_id == d.id) {
+                continue;
+            }
+            picked.push(MapDevice {
+                device_id: d.id.clone(),
+                name: d.name.clone(),
+                led_count: d.led_count,
+            });
+        }
+        if picked.is_empty() {
+            return Err("Pick the strings the map covers.".to_string());
+        }
+        let mut map = SpaceMap {
+            id: format!("map-{}", &crate::web::token()[..10]),
+            name,
+            devices: picked,
+            views: Vec::new(),
+            leds: Vec::new(),
+            field_of_view: None,
+            error: None,
+            span_m: None,
+            world: None,
+            problem: None,
+            applied: false,
+            updated: now_secs(),
+        };
+        crate::cameramap::rebuild(&mut map);
+        app.save_map(&map)?;
+        Ok(map)
+    })
+    .await?;
+    Ok(Json(map_detail(&map)))
+}
+
+async fn update_map(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<MapEdit>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let app = s.app.clone();
+    let map = blocking(move || {
+        let mut map = load_map(&app, &id)?;
+        if let Some(name) = body.name {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err("Give the map a name.".to_string());
+            }
+            map.name = name;
+        }
+        if let Some(applied) = body.applied {
+            if applied && crate::cameramap::space_layouts(&map).is_empty() {
+                return Err("Scan the map before putting it to use.".to_string());
+            }
+            map.applied = applied;
+        }
+        map.updated = now_secs();
+        app.save_map(&map)?;
+        Ok(map)
+    })
+    .await?;
+    Ok(Json(map_detail(&map)))
+}
+
+async fn delete_map(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let app = s.app.clone();
+    blocking(move || {
+        end_scan(&app, &id);
+        app.delete_map(&id)
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Whether every string of the map can be lit for a scan. Strings that
+/// are disabled are never touched, so the scan is refused instead.
+fn ready_to_scan(app: &crate::app::App, map: &SpaceMap) -> std::result::Result<(), String> {
+    let devices = db::devices(&*app.db()?)?;
+    for d in &map.devices {
+        let Some(device) = devices.iter().find(|x| x.id == d.device_id) else {
+            return Err(format!(
+                "{} is no longer one of the devices. Make a new map without it.",
+                d.name
+            ));
+        };
+        if !device.enabled {
+            return Err(format!(
+                "{} is disabled. Enable it to scan the map.",
+                device.name
+            ));
+        }
+        if device.led_count != d.led_count {
+            return Err(format!(
+                "{} had {} LEDs when the map was made and has {} now. Make a new map.",
+                device.name, d.led_count, device.led_count
+            ));
+        }
+        let status = app.engine.status.read().map_err(|e| e.to_string())?;
+        if status
+            .get(&device.id)
+            .is_some_and(|st| !st.online && st.error.is_some())
+        {
+            return Err(format!("{} can't be reached right now.", device.name));
+        }
+    }
+    Ok(())
+}
+
+/// Ends the scan of `map`, if one is going on, and hands its strings back.
+fn end_scan(app: &crate::app::App, map: &str) {
+    let Ok(mut scan) = app.scan.lock() else {
+        return;
+    };
+    if scan.as_ref().is_some_and(|s| s.map_id == map)
+        && let Some(scan) = scan.take()
+    {
+        app.unpaint(scan.devices());
+    }
+}
+
+/// Starts scanning a map from a new spot: its strings light up dim white so
+/// the phone can be aimed, and wait for [`begin_scan`]. Strings that are
+/// disabled are never touched, so the scan is refused instead.
+async fn start_scan(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<ScanOptions>>,
+) -> Result<Json<Value>> {
+    use crate::cameramap::binary::{BinaryScan, STEP_MS};
+    s.user(&headers)?;
+    let options = body.map(|b| b.0).unwrap_or_default();
+    let app = s.app.clone();
+    let out = blocking(move || {
+        let map = load_map(&app, &id)?;
+        ready_to_scan(&app, &map)?;
+        let mut current = app.scan.lock().map_err(|e| e.to_string())?;
+        // Asking again while still aiming (a new brightness, or to keep the
+        // strings lit) carries on the same scan.
+        let id = current
+            .as_ref()
+            .filter(|sc| sc.map_id == map.id && !sc.cycling)
+            .map(|sc| sc.id.clone())
+            .unwrap_or_else(|| format!("scan-{}", &crate::web::token()[..10]));
+        let scan = BinaryScan::new(id, &map, options.brightness.unwrap_or(SCAN_BRIGHTNESS));
+        let out = json!({
+            "scanId": scan.id,
+            "frames": scan.plan().frames(),
+            "bits": scan.plan().bits(),
+            "dataBits": scan.plan().data_bits(),
+            "ledCount": scan.plan().leds(),
+            "stepMs": STEP_MS,
+        });
+        if let Some(old) = current.take() {
+            app.unpaint(old.devices().filter(|d| scan.devices().all(|n| n != *d)));
+        }
+        app.paint(scan.aim());
+        *current = Some(scan);
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+/// Begins cycling the SECDED binary code on the map's strings so the iOS app
+/// can capture and decode a full round on-device at 60 fps.
+async fn begin_scan(
+    State(s): S,
+    headers: HeaderMap,
+    Path((id, scan_id)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    use crate::cameramap::binary::STEP_MS;
+    s.user(&headers)?;
+    let app = s.app.clone();
+    let out = blocking(move || {
+        let mut current = app.scan.lock().map_err(|e| e.to_string())?;
+        let scan = current
+            .as_mut()
+            .filter(|sc| sc.id == scan_id && sc.map_id == id)
+            .ok_or("That scan is over. Start it again.")?;
+        let already_cycling = scan.cycling;
+        scan.start_cycle();
+        let frames = scan.plan().frames();
+        let first = scan.colors(0);
+        drop(current);
+        app.paint(first);
+        if !already_cycling {
+            let shower = app.clone();
+            let scan_id = scan_id.clone();
+            std::thread::Builder::new()
+                .name("map-scan".into())
+                .spawn(move || {
+                    let mut showing = 0usize;
+                    let mut since = std::time::Instant::now();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        let Ok(mut current) = shower.scan.lock() else {
+                            return;
+                        };
+                        let Some(scan) = current.as_ref().filter(|s| s.id == scan_id && s.cycling)
+                        else {
+                            return;
+                        };
+                        if scan.last_touch.elapsed() > std::time::Duration::from_secs(45) {
+                            let scan = current.take().expect("the scan");
+                            shower.unpaint(scan.devices());
+                            return;
+                        }
+                        let step = scan.step();
+                        if step != showing || since.elapsed() > std::time::Duration::from_secs(15) {
+                            let colors = scan.colors(step);
+                            drop(current);
+                            shower.paint(colors);
+                            showing = step;
+                            since = std::time::Instant::now();
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({ "step": 0, "frames": frames, "stepMs": STEP_MS }))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SightingInput {
+    led: u32,
+    x: f32,
+    y: f32,
+    quality: f32,
+    #[serde(default)]
+    depth_m: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddViewRequest {
+    width: u32,
+    height: u32,
+    sightings: Vec<SightingInput>,
+    #[serde(default)]
+    camera: Option<crate::model::ViewCamera>,
+    #[serde(default)]
+    drift: f32,
+    #[serde(default)]
+    washed_out: f32,
+}
+
+/// Adds one on-device decoded angle to a map, rebuilds the 3D positions, and
+/// lights the strings red-to-green to show confidence.
+async fn add_view(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<AddViewRequest>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    if req.width < 32 || req.height < 32 {
+        return Err(ApiError::bad("The camera picture size is invalid."));
+    }
+    let app = s.app.clone();
+    let out = blocking(move || {
+        end_scan(&app, &id);
+        let mut map = load_map(&app, &id)?;
+        let total = map.led_count();
+        let mut sightings = Vec::with_capacity(req.sightings.len());
+        let mut depths = Vec::new();
+        for s in req.sightings {
+            if (s.led as usize) >= total || !s.x.is_finite() || !s.y.is_finite() {
+                continue;
+            }
+            sightings.push(crate::model::MapSighting(
+                s.led,
+                s.x,
+                s.y,
+                s.quality.clamp(0.0, 1.0),
+            ));
+            if let Some(d) = s.depth_m
+                && d.is_finite()
+                && d > 0.1
+                && d < 30.0
+            {
+                depths.push((s.led, d));
+            }
+        }
+        let found = sightings.len();
+        let offsets = map.offsets();
+        let strings: Vec<Value> = map
+            .devices
+            .iter()
+            .zip(&offsets)
+            .map(|(d, &start)| {
+                let seen = sightings
+                    .iter()
+                    .filter(|s| (start..start + d.led_count).contains(&(s.0 as usize)))
+                    .count();
+                json!({ "name": d.name, "seen": seen, "of": d.led_count })
+            })
+            .collect();
+        if found == 0 {
+            app.unpaint(map.devices.iter().map(|d| d.device_id.as_str()));
+            return Ok(json!({
+                "found": 0,
+                "strings": strings,
+                "washedOut": req.washed_out,
+                "drift": req.drift,
+                "map": map_detail(&map),
+            }));
+        }
+        map.views.push(crate::model::MapView {
+            id: format!("view-{}", &crate::web::token()[..10]),
+            created: now_secs(),
+            width: req.width,
+            height: req.height,
+            sightings,
+            drift: req.drift,
+            washed_out: req.washed_out,
+            position: None,
+            forward: None,
+            agreed: 0,
+            camera: req.camera,
+            depths,
+        });
+        crate::cameramap::rebuild(&mut map);
+        map.updated = now_secs();
+        app.save_map(&map)?;
+        app.paint(crate::cameramap::quality_colors(&map, SCAN_BRIGHTNESS));
+        Ok(json!({
+            "found": found,
+            "strings": strings,
+            "washedOut": req.washed_out,
+            "drift": req.drift,
+            "map": map_detail(&map),
+        }))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+/// Stops a scan (or the red-to-green display) and hands the strings back.
+async fn stop_scan(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let app = s.app.clone();
+    blocking(move || {
+        end_scan(&app, &id);
+        let map = load_map(&app, &id)?;
+        app.unpaint(map.devices.iter().map(|d| d.device_id.as_str()));
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Removes one angle and works the map out again without it.
+async fn delete_view(
+    State(s): S,
+    headers: HeaderMap,
+    Path((id, view)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let app = s.app.clone();
+    let map = blocking(move || {
+        let mut map = load_map(&app, &id)?;
+        let before = map.views.len();
+        map.views.retain(|v| v.id != view);
+        if map.views.len() == before {
+            return Err("That angle is already gone.".to_string());
+        }
+        crate::cameramap::rebuild(&mut map);
+        if crate::cameramap::space_layouts(&map).is_empty() {
+            map.applied = false;
+        }
+        map.updated = now_secs();
+        app.save_map(&map)?;
+        Ok(map)
+    })
+    .await?;
+    Ok(Json(map_detail(&map)))
+}
+
+/// Shows on the strings how well each LED is placed, red to green, or
+/// hands them back. The display ends by itself after two minutes.
+async fn show_quality(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<QualityRequest>,
+) -> Result<Json<Value>> {
+    s.user(&headers)?;
+    let app = s.app.clone();
+    blocking(move || {
+        let map = load_map(&app, &id)?;
+        end_scan(&app, &id);
+        if !body.on {
+            app.unpaint(map.devices.iter().map(|d| d.device_id.as_str()));
+            return Ok(());
+        }
+        let devices = db::devices(&*app.db()?)?;
+        for d in &map.devices {
+            let device = devices.iter().find(|x| x.id == d.device_id);
+            if device.is_none_or(|x| !x.enabled || x.led_count != d.led_count) {
+                return Err(format!("{} is disabled or has changed.", d.name));
+            }
+        }
+        app.paint(crate::cameramap::quality_colors(
+            &map,
+            body.brightness.unwrap_or(SCAN_BRIGHTNESS),
+        ));
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[cfg(test)]

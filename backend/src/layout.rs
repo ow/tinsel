@@ -241,8 +241,29 @@ pub fn repair_strays(layout: &mut device::Layout) {
     }
 }
 
+/// Whether a light is drawn in the space of the map its string is part
+/// of: the map is in use, and the light is laid out as mapped.
+pub fn in_space(device: &Device, fixture: &Fixture) -> bool {
+    fixture.layout == LayoutMode::Device
+        && device
+            .space
+            .as_ref()
+            .is_some_and(|s| s.points.len() >= fixture.start + fixture.count)
+}
+
 pub fn fixture_layout(device: &Device, fixture: &Fixture) -> FixtureLayout {
     let n = fixture.count;
+    if let (true, Some(space)) = (in_space(device, fixture), &device.space) {
+        // Already 0..1 across the whole map, and left that way: the light
+        // takes up its own corner of the space all the map's lights share.
+        let mut points = space.points[fixture.start..fixture.start + n].to_vec();
+        if fixture.reversed {
+            points.reverse();
+        }
+        let mut l = FixtureLayout::plain(points, space.aspect);
+        l.scale = fixture.scale;
+        return l;
+    }
     let in_order = || (0..n).map(|i| [i as f32, 0.0, 0.0]).collect();
     let mut raw: Vec<[f32; 3]> = match &fixture.layout {
         LayoutMode::Device | LayoutMode::Along => match &device.layout {
@@ -304,6 +325,7 @@ mod tests {
             info: None,
             lifx: None,
             layout,
+            space: None,
         }
     }
 
@@ -322,6 +344,35 @@ mod tests {
             scale: 1.0,
             group: 0,
         }
+    }
+
+    #[test]
+    fn lights_of_a_map_keep_their_place_in_its_space() {
+        let mut d = device(None);
+        d.space = Some(crate::model::SpaceLayout {
+            map: "m".into(),
+            aspect: 3.0,
+            points: vec![
+                [0.5, 0.1, 0.2],
+                [0.6, 0.1, 0.2],
+                [0.7, 0.2, 0.2],
+                [0.8, 0.2, 0.3],
+            ],
+        });
+        // Not stretched to fill 0..1: the light is one corner of the map.
+        let l = fixture_layout(&d, &fixture(1, 3, LayoutMode::Device));
+        assert_eq!(
+            l.points,
+            [[0.6, 0.1, 0.2], [0.7, 0.2, 0.2], [0.8, 0.2, 0.3]]
+        );
+        assert_eq!(l.aspect, 3.0);
+        assert!(in_space(&d, &fixture(1, 3, LayoutMode::Device)));
+        // A light with a layout of its own choosing keeps it.
+        assert!(!in_space(&d, &fixture(0, 4, LayoutMode::Linear)));
+        let l = fixture_layout(&d, &fixture(0, 4, LayoutMode::Linear));
+        assert_eq!(l.points[3], [1.0, 0.5, 0.5]);
+        // A space that doesn't cover the light is not used.
+        assert!(!in_space(&d, &fixture(2, 5, LayoutMode::Device)));
     }
 
     #[test]

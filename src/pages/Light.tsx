@@ -187,7 +187,7 @@ function Light({
             : "Disabled"}
           {status?.output === "live" &&
             status.fps > 0 &&
-            ` · ${status.fps.toFixed(0)} fps`}
+            ` · ${(status.localFps ?? status.fps).toFixed(0)} fps${status.localFps != null ? " sent" : ""}`}
         </Badge>
         <Link
           to={`/lights/${encodeURIComponent(fixture.id)}/settings`}

@@ -63,7 +63,13 @@ export function EffectsPage() {
   const effects = state.scripts.filter((s) => s.kind === "effect");
   const transitions = state.scripts.filter((s) => s.kind === "transition");
   const groups = groupByCategory(effects);
+  const custom = effects.filter((s) => !s.builtin);
   const [category, setCategory] = useState("All");
+  const selected = category === "Custom" && !custom.length ? "All" : category;
+  const visibleGroups =
+    selected === "Custom"
+      ? groupByCategory(custom)
+      : groups.filter(([name]) => selected === "All" || selected === name);
   // Thumbnails render on the first mapped light, so they look like the real thing.
   const light = state.fixtures.find((f) => f.layout?.points.length);
   const layout = light?.layout ?? { points: GRID, aspect: 1 };
@@ -109,26 +115,25 @@ export function EffectsPage() {
       <div className="sticky top-16 z-20 -mx-4 bg-ink/80 px-4 py-2 backdrop-blur-xl">
         <CategoryChips
           groups={[...groups, ["Transitions", transitions]]}
-          value={category}
+          facets={custom.length ? [["Custom", custom.length]] : []}
+          value={selected}
           onChange={setCategory}
         />
       </div>
 
-      {groups
-        .filter(([c]) => category === "All" || category === c)
-        .map(([c, scripts]) => (
-          <section key={c} className="space-y-3">
-            <h2 className={heading}>{c}</h2>
-            <CategoryGrid
-              category={c}
-              scripts={scripts}
-              grid={(list) => (
-                <Grid scripts={list} frames={effectFrames} layout={layout} />
-              )}
-            />
-          </section>
-        ))}
-      {(category === "All" || category === "Transitions") && (
+      {visibleGroups.map(([c, scripts]) => (
+        <section key={c} className="space-y-3">
+          <h2 className={heading}>{c}</h2>
+          <CategoryGrid
+            category={c}
+            scripts={scripts}
+            grid={(list) => (
+              <Grid scripts={list} frames={effectFrames} layout={layout} />
+            )}
+          />
+        </section>
+      ))}
+      {(selected === "All" || selected === "Transitions") && (
         <section className="space-y-3">
           <h2 className={heading}>Transitions</h2>
           <Grid

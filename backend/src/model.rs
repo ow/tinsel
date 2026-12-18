@@ -50,6 +50,22 @@ pub struct Device {
     pub lifx: Option<device::lifx::Version>,
     #[serde(default)]
     pub layout: Option<device::Layout>,
+    /// Where the LEDs are in the map this string is part of, when that map
+    /// is in use. Kept with the map, not with the device: storage fills it
+    /// in on reading.
+    #[serde(skip)]
+    pub space: Option<SpaceLayout>,
+}
+
+/// A string's LEDs in the space of a map: each axis runs 0..1 across the
+/// whole map (x right, y up, z towards the first camera), so effects draw
+/// one picture over every string in it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SpaceLayout {
+    pub map: String,
+    /// The map's width over its height.
+    pub aspect: f32,
+    pub points: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -523,6 +539,173 @@ pub fn slug(name: &str) -> String {
         }
     }
     out.trim_end_matches('-').to_string()
+}
+
+// ---- Maps: several strings in one space ----------------------------------
+
+/// How an LED's place in a map is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LedFix {
+    /// Where the rays from two or more angles cross.
+    Crossed,
+    /// Seen from one angle only: on that ray, as deep as its neighbours.
+    Ray,
+    /// Not seen: between its neighbours along the string.
+    Between,
+    /// The map has a single angle so far: flat, as in that picture.
+    Flat,
+    /// Nothing to go by.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapDevice {
+    pub device_id: String,
+    pub name: String,
+    pub led_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapLed {
+    /// x right, y up, z towards the first camera; the whole map spans
+    /// about one unit.
+    pub at: [f32; 3],
+    pub fix: LedFix,
+    /// Angles that agree on it.
+    pub views: u8,
+    /// 0 (a guess) to 1 (pinned down); what the lights show red to green.
+    pub confidence: f32,
+}
+
+/// One LED in one scan: its index among all the map's LEDs, its place in
+/// the picture in pixels, and how clear the reading was (0..1).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MapSighting(pub u32, pub f32, pub f32, pub f32);
+
+/// One scan of the map from one spot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapView {
+    pub id: String,
+    pub created: i64,
+    pub width: u32,
+    pub height: u32,
+    pub sightings: Vec<MapSighting>,
+    /// How far the camera moved during the scan, in pixels.
+    #[serde(default)]
+    pub drift: f32,
+    /// Share of the lit picture that washed out to white.
+    #[serde(default)]
+    pub washed_out: f32,
+    /// Where the camera stood and which way it looked, once the map could
+    /// relate this angle to the others.
+    #[serde(default)]
+    pub position: Option<[f32; 3]>,
+    #[serde(default)]
+    pub forward: Option<[f32; 3]>,
+    /// Sightings that agree with the solved map.
+    #[serde(default)]
+    pub agreed: usize,
+    /// What the camera reported about itself, when the phone app took the
+    /// scan.
+    #[serde(default)]
+    pub camera: Option<ViewCamera>,
+    /// Optional per-LED LiDAR depth measurements in metres, `(led, depth_m)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depths: Vec<(u32, f32)>,
+}
+
+/// A map's place in one ARKit tracking session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapWorld {
+    pub session: String,
+    /// Map coordinates to that session's world (metres, y up), 16 numbers
+    /// column by column.
+    pub to_world: [f32; 16],
+}
+
+/// A phone camera's own account of a picture, as ARKit gives it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewCamera {
+    /// Focal lengths and optical centre in pixels of a picture `width` by
+    /// `height`.
+    pub fx: f32,
+    pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Camera to world, column by column: metres, y up, the camera looking
+    /// along its own −z with +y to its top.
+    pub transform: [f32; 16],
+    /// The tracking session the transform belongs to.
+    pub session: String,
+    /// Whether ARKit tracking was `.normal` when the scan was taken.
+    #[serde(default = "yes")]
+    pub tracking_normal: bool,
+}
+
+/// Several strings mapped into one space with a camera.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceMap {
+    pub id: String,
+    pub name: String,
+    /// The strings, in the order their LEDs are numbered across the map.
+    pub devices: Vec<MapDevice>,
+    #[serde(default)]
+    pub views: Vec<MapView>,
+    /// Every LED of every string, in that order.
+    #[serde(default)]
+    pub leds: Vec<MapLed>,
+    /// What the camera sees along the picture's long side, in degrees, as
+    /// the solver worked it out.
+    #[serde(default)]
+    pub field_of_view: Option<f32>,
+    /// How far the angles disagree on average, in thousandths of the
+    /// picture's long side.
+    #[serde(default)]
+    pub error: Option<f32>,
+    /// The longest side of the lights in metres, when a tracking camera
+    /// measured it.
+    #[serde(default)]
+    pub span_m: Option<f32>,
+    /// Where the map sits in the phone's own tracked space, when it was
+    /// built on one: lets the app draw the LEDs over the camera picture.
+    #[serde(default)]
+    pub world: Option<MapWorld>,
+    /// Why the angles couldn't be put together, when they couldn't.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Whether the lights use this map: effects then run across all its
+    /// strings as one.
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub updated: i64,
+}
+
+impl SpaceMap {
+    pub fn led_count(&self) -> usize {
+        self.devices.iter().map(|d| d.led_count).sum()
+    }
+
+    /// Where each string's LEDs start in the map's numbering.
+    pub fn offsets(&self) -> Vec<usize> {
+        self.devices
+            .iter()
+            .scan(0, |at, d| {
+                let start = *at;
+                *at += d.led_count;
+                Some(start)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

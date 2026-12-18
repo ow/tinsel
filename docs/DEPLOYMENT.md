@@ -1,13 +1,68 @@
-# Deployment
+# Run the Tinsel server
 
-The app is one container (`ghcr.io/fruitiex/glimmer`, built by `nix build .#container`) that serves the UI and API on port 8080 as UID 10001 with a read-only root filesystem. It keeps its SQLite database in `/data`.
+Build from this repo at the same revision as the iPhone app. The upstream Glimmer image does not contain Tinsel's server changes.
 
-- **One replica only.** The server owns the realtime streams to the strings, and two copies would fight over them. Use the `Recreate` strategy.
-- **Network:** the pod sends UDP to port 7777 and HTTP to port 80 on each string, so it needs plain outbound access to the LAN the strings are on. Ordinary pod networking with NAT works; no host networking is needed.
-- **Storage:** on NFS, set `GLIMMER_SQLITE_JOURNAL_MODE=DELETE`, because SQLite's WAL doesn't work on network filesystems.
-- **Time zone:** seasonal playlists start and end at local midnight. The image has no local time zone, so set `GLIMMER_TZ` (an IANA name such as `Europe/Helsinki`); without it, `TZ` is used if it names a zone, else UTC. The schedule's state is kept in the database, so windows that start or end while the app is down are caught up on the next start.
-- **Health:** `/api/health` reports liveness and `/api/ready` checks the database.
-- **Backups:** `glimmer --backup <file>` writes a consistent copy of the database.
-- **Shutdown:** on SIGTERM the server stops streaming. Strings showing a live effect keep their last frame until their realtime timeout, then go back to their own movie. Strings playing an uploaded movie keep playing it.
+## Run from source
 
-CI (`.github/workflows/build.yml`) runs the Rust checks, the frontend build and the browser checks against a fake string, builds and smoke-tests the container, and on `main` publishes the image and asks the [homelab](https://github.com/FruitieX/homelab) repository to deploy the new digest.
+1. Install Node.js and Rust on your Mac or Linux host. On Linux, you can also use this repo's `nix develop` shell.
+2. From the repo root, build the web assets with `npm ci && npm run build`.
+3. Pick the address your phone will use, such as `https://lights.example.com`. Set `GLIMMER_ORIGIN` to that exact address. Point your HTTPS reverse proxy at the server (by default `127.0.0.1:3111`).
+4. [Configure OpenID Connect](server.md#configuration) and register `<origin>/auth/callback` with your identity provider.
+5. From the repo root, run `cargo run --release --manifest-path backend/Cargo.toml`. Open your chosen address on the iPhone to check it reaches the server, then enter it in Tinsel.
+
+For a smoke test on your Mac only, use `GLIMMER_ORIGIN=http://127.0.0.1:3111 GLIMMER_DEV_LOGIN=1 cargo run --manifest-path backend/Cargo.toml` and visit `http://127.0.0.1:3111`. Development sign-in grants access without credentials. Do not enable it on a shared deployment.
+
+## Use Tailscale without a separate login
+
+Tailscale can reach your server from your iPhone even when you're away from home. Keep the server on your home network: **the server**, not Tailscale on your phone, needs to discover and talk to the lights. This sign-in mode permits exactly one Tailscale login.
+
+1. Install Tailscale on the server and iPhone. Sign in to the same tailnet and [enable HTTPS for Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve). Your tailnet rules must allow the iPhone to reach the server's HTTPS port.
+2. On the server, run the following. If Serve asks you to enable HTTPS, follow the prompt. Copy the HTTPS address it prints for the next step. Use **Serve**, not Funnel, so access stays inside your tailnet.
+
+   ```sh
+   tailscale serve --bg 3112
+   ```
+
+3. Install [Caddy](https://caddyserver.com/docs/install). Create a file called `Tinsel.Caddyfile` outside the repo. Tailscale Serve supplies the caller's identity; Caddy adds the local secret Tinsel requires before trusting that identity. Both Caddy's listener and Tinsel's backend stay on loopback.
+
+   ```caddyfile
+   {
+       admin off
+   }
+
+   http://:3112 {
+       bind 127.0.0.1
+       reverse_proxy 127.0.0.1:3111 {
+           header_up X-Glimmer-Proxy-Token {$GLIMMER_TAILSCALE_PROXY_TOKEN}
+       }
+   }
+   ```
+
+4. In a terminal at the repo root, replace the example URL and login below. Use the exact URL from Serve (without a path) and the exact Tailscale login used on your iPhone. Don't set development sign-in or OIDC variables for this setup.
+
+   ```sh
+   export GLIMMER_ORIGIN='https://your-server.your-tailnet.ts.net'
+   export GLIMMER_TAILSCALE_LOGIN='you@example.com'
+   export GLIMMER_TAILSCALE_PROXY_TOKEN="$(openssl rand -hex 32)"
+   export GLIMMER_BIND='127.0.0.1:3111'
+
+   caddy start --config /path/to/Tinsel.Caddyfile --adapter caddyfile
+   cargo run --release --manifest-path backend/Cargo.toml
+   ```
+
+   The proxy and server must use the same token. For a permanent installation, keep it in a private environment file outside the checkout and load it for both services. Don't publish either local port, and never commit the token. If you're using Docker for Tinsel, map its port as `-p 127.0.0.1:3111:8080`, keep Caddy on the host, and leave the image's internal bind setting alone.
+
+5. With Tailscale connected on the iPhone, open the HTTPS URL in Safari. Then enter it in Tinsel, tap **Connect** and approve **Link**. If the site loads but sign-in is denied, check the phone's Tailscale login and that both processes have the same proxy token. For multiple household logins, use OIDC instead; Tailscale Serve can still provide the private HTTPS address, forwarding to the server directly without this Caddy bridge.
+
+## Run in Docker
+
+Build and load the image on a Linux build host with Nix:
+
+```sh
+nix build .#container
+docker load -i result
+```
+
+The image is tagged `tinsel:main`, listens on port `8080`, and stores its database in `/data`. Persist that directory with a volume and set the same origin and sign-in environment variables as above. Keep credentials and device configuration outside the checkout. The server must be able to reach your lights; network discovery also needs access to their local network.
+
+Then [install and link the iPhone app](../README.md#get-started).

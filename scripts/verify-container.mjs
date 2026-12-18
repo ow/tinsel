@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
-const image = process.env.GLIMMER_TEST_IMAGE ?? "ghcr.io/fruitiex/glimmer:main";
+const image = process.env.GLIMMER_TEST_IMAGE ?? "tinsel:main";
 const name = `glimmer-check-${randomUUID().slice(0, 8)}`;
 const docker = (...args) =>
   execFileSync("docker", args, {

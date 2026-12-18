@@ -5,7 +5,7 @@ use crate::{
     builtin,
     model::{
         Device, EffectDefaults, Fixture, FixtureState, Look, Playlist, Preset, ScriptKind,
-        ScriptSource, Settings, Transitions,
+        ScriptSource, Settings, SpaceLayout, SpaceMap, Transitions,
     },
     script::{Meta, Scripts},
 };
@@ -57,7 +57,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             PRIMARY KEY(script_id, version));
          CREATE TABLE IF NOT EXISTS effect_defaults(id TEXT PRIMARY KEY, data TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS users(sub TEXT PRIMARY KEY, username TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, sub TEXT NOT NULL, expires INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, sub TEXT NOT NULL, expires INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS maps(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS spaces(device_id TEXT PRIMARY KEY, data TEXT NOT NULL);",
     )
     .map_err(err)?;
     crate::images::migrate(&db)?;
@@ -138,18 +140,84 @@ pub fn devices(db: &Connection) -> Result<Vec<Device>> {
         .prepare("SELECT data FROM devices ORDER BY id")
         .map_err(err)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
-    rows.map(|r| serde_json::from_str(&r.map_err(err)?).map_err(err))
-        .collect()
+    let mut devices: Vec<Device> = rows
+        .map(|r| serde_json::from_str(&r.map_err(err)?).map_err(err))
+        .collect::<Result<_>>()?;
+    for d in &mut devices {
+        d.space = space(db, &d.id)?;
+    }
+    Ok(devices)
 }
 
 pub fn device(db: &Connection, id: &str) -> Result<Option<Device>> {
-    db.query_row("SELECT data FROM devices WHERE id=?1", [id], |r| {
-        r.get::<_, String>(0)
-    })
-    .optional()
-    .map_err(err)?
-    .map(|d| serde_json::from_str(&d).map_err(err))
-    .transpose()
+    let device: Option<Device> = db
+        .query_row("SELECT data FROM devices WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(err)?
+        .map(|d| serde_json::from_str(&d).map_err(err))
+        .transpose()?;
+    match device {
+        Some(mut d) => {
+            d.space = space(db, &d.id)?;
+            Ok(Some(d))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The string's place in the map it is part of, when that map is in use.
+/// One that no longer fits the string (its LED count changed) is ignored.
+fn space(db: &Connection, device_id: &str) -> Result<Option<SpaceLayout>> {
+    let data: Option<String> = db
+        .query_row(
+            "SELECT data FROM spaces WHERE device_id=?1",
+            [device_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+}
+
+/// The applied calibration map covering each physical device. Read just
+/// the group key here, rather than decoding every coordinate on a playlist tick.
+pub fn device_playback_maps(db: &Connection) -> Result<HashMap<String, String>> {
+    db.prepare("SELECT device_id, json_extract(data, '$.map') FROM spaces")
+        .map_err(err)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(err)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(err)
+}
+
+/// Puts the strings of `map` in its space (or takes them out again when
+/// `layouts` is empty): what the lights' effects are drawn in from then on.
+pub fn set_spaces(db: &Connection, map: &str, layouts: &[(String, SpaceLayout)]) -> Result<()> {
+    let mut stmt = db
+        .prepare("SELECT device_id, data FROM spaces")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(err)?;
+    for row in rows {
+        let (device_id, data) = row.map_err(err)?;
+        let of_map = serde_json::from_str::<SpaceLayout>(&data).is_ok_and(|s| s.map == map);
+        if of_map {
+            db.execute("DELETE FROM spaces WHERE device_id=?1", [&device_id])
+                .map_err(err)?;
+        }
+    }
+    for (device_id, layout) in layouts {
+        db.execute(
+            "INSERT INTO spaces(device_id,data) VALUES(?1,?2)
+             ON CONFLICT(device_id) DO UPDATE SET data=excluded.data",
+            params![device_id, serde_json::to_string(layout).map_err(err)?],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
 }
 
 /// Repairs stray points in layouts stored before strays were repaired on
@@ -182,6 +250,8 @@ pub fn delete_device(db: &Connection, id: &str) -> Result<()> {
         delete_fixture(db, &f.0.id)?;
     }
     db.execute("DELETE FROM devices WHERE id=?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM spaces WHERE device_id=?1", [id])
         .map_err(err)?;
     Ok(())
 }
@@ -668,6 +738,43 @@ pub fn new_script_id(db: &Connection, name: &str) -> Result<String> {
         n += 1;
     }
     Ok(id)
+}
+
+// ---- Maps ----
+
+pub fn maps(db: &Connection) -> Result<Vec<SpaceMap>> {
+    let mut stmt = db
+        .prepare("SELECT data FROM maps ORDER BY id")
+        .map_err(err)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+    rows.map(|r| serde_json::from_str(&r.map_err(err)?).map_err(err))
+        .collect()
+}
+
+pub fn map(db: &Connection, id: &str) -> Result<Option<SpaceMap>> {
+    db.query_row("SELECT data FROM maps WHERE id=?1", [id], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(err)?
+    .map(|d| serde_json::from_str(&d).map_err(err))
+    .transpose()
+}
+
+pub fn save_map(db: &Connection, m: &SpaceMap) -> Result<()> {
+    db.execute(
+        "INSERT INTO maps(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        params![m.id, serde_json::to_string(m).map_err(err)?],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+pub fn delete_map(db: &Connection, id: &str) -> Result<()> {
+    set_spaces(db, id, &[])?;
+    db.execute("DELETE FROM maps WHERE id=?1", [id])
+        .map_err(err)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::{
     engine::{Command, Engine, Transition},
     model::{
         Device, DeviceKind, Fixture, FixtureState, LayoutMode, Look, Playlist, PlaylistEntry,
-        Preset, Scheduled, ScriptSource, Selection, Settings, Slot, TransitionSpec,
+        Preset, Scheduled, ScriptSource, Selection, Settings, Slot, SpaceMap, TransitionSpec,
     },
     playlist::{self, Run},
 };
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 
@@ -39,6 +39,9 @@ pub struct App {
     pub engine: Engine,
     pub events: broadcast::Sender<Event>,
     pub ai: Option<Ai>,
+    /// The scan of a map that is going on, if any. One at a time: the
+    /// strings can only show one thing.
+    pub scan: Mutex<Option<crate::cameramap::binary::BinaryScan>>,
 }
 
 /// A change to a fixture's state, from the UI or MQTT. Absent fields stay.
@@ -66,6 +69,7 @@ pub struct StatePatch {
     pub color: Option<String>,
     pub transition_ms: Option<u32>,
     pub transition: Option<TransitionSpec>,
+    pub playback_batch: Option<String>,
 }
 
 /// Initial devices, read once from `GLIMMER_SEED` when the database is empty.
@@ -113,6 +117,7 @@ pub fn new_device(name: &str, ip: &str, enabled: bool, kind: DeviceKind) -> Devi
         info: None,
         lifx: None,
         layout: None,
+        space: None,
     }
 }
 
@@ -172,7 +177,73 @@ impl App {
             engine: Engine::new(lookup, transitions),
             events: broadcast::channel(256).0,
             ai,
+            scan: Mutex::default(),
         })
+    }
+
+    /// Has strings show exactly these colours in place of their looks
+    /// (while a map is scanned, or to show how well it is known).
+    pub fn paint(&self, colors: Vec<(String, Vec<[u8; 3]>)>) {
+        for (device, colors) in colors {
+            self.engine.send(&device, Command::Paint(Some(colors)));
+        }
+    }
+
+    /// Hands strings back to their looks.
+    pub fn unpaint<'a>(&self, devices: impl Iterator<Item = &'a str>) {
+        for device in devices {
+            self.engine.send(device, Command::Paint(None));
+        }
+    }
+
+    /// Stores a map. A map that is in use puts its strings in its space,
+    /// taking them out of any other map's; one that isn't takes them out
+    /// of its own. The strings' lights are laid out afresh either way.
+    pub fn save_map(&self, map: &SpaceMap) -> Result<(), String> {
+        let mut touched: HashSet<String> =
+            map.devices.iter().map(|d| d.device_id.clone()).collect();
+        {
+            let db = self.db()?;
+            let layouts = if map.applied {
+                crate::cameramap::space_layouts(map)
+            } else {
+                Vec::new()
+            };
+            if !layouts.is_empty() {
+                for mut other in db::maps(&db)? {
+                    let shares = other.devices.iter().any(|d| touched.contains(&d.device_id));
+                    if other.id != map.id && other.applied && shares {
+                        other.applied = false;
+                        db::set_spaces(&db, &other.id, &[])?;
+                        db::save_map(&db, &other)?;
+                        touched.extend(other.devices.into_iter().map(|d| d.device_id));
+                    }
+                }
+            }
+            db::set_spaces(&db, &map.id, &layouts)?;
+            db::save_map(&db, map)?;
+        }
+        for id in touched {
+            self.sync_device(&id, false)?;
+        }
+        self.changed();
+        Ok(())
+    }
+
+    pub fn delete_map(&self, id: &str) -> Result<(), String> {
+        let devices = {
+            let db = self.db()?;
+            let Some(map) = db::map(&db, id)? else {
+                return Ok(());
+            };
+            db::delete_map(&db, id)?;
+            map.devices
+        };
+        for d in devices {
+            self.sync_device(&d.device_id, false)?;
+        }
+        self.changed();
+        Ok(())
     }
 
     pub fn db(&self) -> Result<MutexGuard<'_, Connection>, String> {
@@ -344,6 +415,8 @@ impl App {
                 self.engine.send(
                     &device.id,
                     Command::Apply {
+                        requested_at: Instant::now(),
+                        entry: self.diagnostic_entry(&f.id, &state),
                         fixture: f.id,
                         state,
                         transition: Transition::Instant,
@@ -467,6 +540,16 @@ impl App {
         Ok(Some(db::with_effect_defaults(db, look)?))
     }
 
+    fn playback_group(
+        fixture: &Fixture,
+        maps: &HashMap<String, String>,
+    ) -> playlist::PlaybackGroup {
+        maps.get(&fixture.device_id).map_or_else(
+            || playlist::PlaybackGroup::Manual(fixture.group),
+            |map| playlist::PlaybackGroup::Map(map.clone()),
+        )
+    }
+
     /// Moves a fixture's playlist on (or starts it) and returns the look to
     /// show, skipping entries whose effect is gone. `None` when there is
     /// nothing to play: the fixture keeps its look.
@@ -482,7 +565,11 @@ impl App {
             runs.remove(fixture);
             return Ok(None);
         };
-        let group = db::fixture(db, fixture)?.map_or(0, |(f, _)| f.group);
+        let maps = db::device_playback_maps(db)?;
+        let group = db::fixture(db, fixture)?
+            .map_or(playlist::PlaybackGroup::Manual(0), |(f, _)| {
+                Self::playback_group(&f, &maps)
+            });
         let rng = &mut rand::rng();
         let own = runs
             .remove(fixture)
@@ -501,7 +588,7 @@ impl App {
             (Some(run), _) => Some(run),
             (None, Some(mut run)) => run.advance(list, rng).then_some(run),
             (None, None) => Run::start(list, rng).map(|mut r| {
-                r.group = group;
+                r.group = group.clone();
                 r
             }),
         };
@@ -549,6 +636,20 @@ impl App {
         Ok(())
     }
 
+    fn diagnostic_entry(
+        &self,
+        fixture: &str,
+        state: &FixtureState,
+    ) -> Option<crate::playback::Entry> {
+        let playlist = state.playlist_id.as_deref()?;
+        self.runs
+            .lock()
+            .ok()?
+            .get(fixture)
+            .filter(|run| run.playlist == playlist && state.power)
+            .and_then(Run::diagnostic_entry)
+    }
+
     /// What a fixture's playlist is playing, for the UI.
     pub fn playing(&self, fixture: &str) -> Option<Value> {
         self.runs.lock().ok()?.get(fixture).map(Run::info)
@@ -565,6 +666,7 @@ impl App {
             let db = self.db()?;
             let fixtures = db::fixtures(&db)?;
             let playlists: Vec<Playlist> = db::playlists(&db)?;
+            let maps = db::device_playback_maps(&db)?;
             let mut runs = self.runs.lock().map_err(|e| e.to_string())?;
             runs.retain(|id, run| {
                 fixtures.iter().any(|(f, s)| {
@@ -578,10 +680,11 @@ impl App {
                     let Some(run) = runs.get(&f.id) else {
                         return true;
                     };
-                    playlists
-                        .iter()
-                        .find(|p| p.id == run.playlist)
-                        .is_none_or(|p| run.current_removed(p))
+                    run.group != Self::playback_group(f, &maps)
+                        || playlists
+                            .iter()
+                            .find(|p| p.id == run.playlist)
+                            .is_none_or(|p| run.current_removed(p))
                         || run.started.elapsed().as_secs_f64() >= run.duration_s()
                 })
                 .map(|(f, _)| f.id.clone())
@@ -596,7 +699,18 @@ impl App {
     /// Moves a light that changed group over to its new group's playlist
     /// run (or a run of its own), right away.
     pub fn regroup(&self, id: &str) -> Result<(), String> {
-        self.runs.lock().map_err(|e| e.to_string())?.remove(id);
+        {
+            let db = self.db()?;
+            let Some((fixture, _)) = db::fixture(&db, id)? else {
+                return Ok(());
+            };
+            let group = Self::playback_group(&fixture, &db::device_playback_maps(&db)?);
+            let mut runs = self.runs.lock().map_err(|e| e.to_string())?;
+            if runs.get(id).is_some_and(|run| run.group == group) {
+                return Ok(());
+            }
+            runs.remove(id);
+        }
         self.advance_playlist(id)
     }
 
@@ -615,6 +729,16 @@ impl App {
                 return Ok(());
             };
             if look == state.look {
+                // Consecutive equal looks still have distinct playlist entries.
+                // Don't send a command or change pacing just to mark the boundary.
+                if let Some(recorder) = self.engine.recorder(&fixture.device_id) {
+                    recorder.change(
+                        Instant::now(),
+                        id,
+                        &state,
+                        self.diagnostic_entry(id, &state),
+                    );
+                }
                 return Ok(());
             }
             state.look = look;
@@ -636,6 +760,8 @@ impl App {
         self.engine.send(
             &fixture.device_id,
             Command::Apply {
+                requested_at: Instant::now(),
+                entry: self.diagnostic_entry(&fixture.id, &state),
                 fixture: fixture.id.clone(),
                 state,
                 transition,
@@ -753,6 +879,7 @@ impl App {
 
     /// Applies a change to a fixture, stores it and shows it.
     pub fn set_state(&self, id: &str, patch: StatePatch) -> Result<FixtureState, String> {
+        let requested_at = self.engine.playback_start(patch.playback_batch.as_deref());
         let (fixture, state) = {
             let db = self.db()?;
             let (fixture, mut state) =
@@ -906,6 +1033,8 @@ impl App {
         self.engine.send(
             &fixture.device_id,
             Command::Apply {
+                requested_at,
+                entry: self.diagnostic_entry(id, &state),
                 fixture: fixture.id.clone(),
                 state: state.clone(),
                 transition,
@@ -925,6 +1054,8 @@ impl App {
         self.engine.send(
             &fixture.device_id,
             Command::Apply {
+                requested_at: Instant::now(),
+                entry: None,
                 fixture: fixture.id,
                 state,
                 transition: Transition::Auto,
@@ -941,6 +1072,8 @@ impl App {
         self.engine.send(
             &fixture.device_id,
             Command::Apply {
+                requested_at: Instant::now(),
+                entry: self.diagnostic_entry(id, &state),
                 fixture: fixture.id,
                 state,
                 transition: Transition::Auto,
@@ -1313,6 +1446,55 @@ mod tests {
         let tree = app.fixture("Tree").unwrap().1;
         assert_eq!(tree.look.script_id, "aurora");
         assert_eq!(state(&app).look.script_id, "aurora");
+    }
+
+    #[test]
+    fn applied_map_lights_share_a_playlist_without_changing_their_manual_groups() {
+        let (_dir, app) = app();
+        {
+            let db = app.db().unwrap();
+            let deck = new_device("Deck string", "192.0.2.30", false, DeviceKind::Twinkly);
+            let lawn = new_device("Lawn string", "192.0.2.31", false, DeviceKind::Twinkly);
+            db::save_device(&db, &deck).unwrap();
+            db::save_device(&db, &lawn).unwrap();
+            let mut fixture = new_fixture("Deck", &deck, 0, 5, 2);
+            fixture.group = 2;
+            db::save_fixture(&db, &fixture, &FixtureState::default()).unwrap();
+            let outside = new_fixture("Lawn", &lawn, 0, 5, 3);
+            db::save_fixture(&db, &outside, &FixtureState::default()).unwrap();
+            let space = crate::model::SpaceLayout {
+                map: "patio".into(),
+                aspect: 1.0,
+                points: vec![[0.0, 0.0, 0.0]; 5],
+            };
+            db::set_spaces(
+                &db,
+                "patio",
+                &[("curtain".into(), space.clone()), (deck.id, space)],
+            )
+            .unwrap();
+        }
+        set(&app, json!({"playlist": "calm", "power": true})).unwrap();
+        app.advance_playlist("Curtain").unwrap();
+        for id in ["Deck", "Lawn"] {
+            app.set_state(
+                id,
+                serde_json::from_value(json!({"playlist": "calm", "power": true})).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(state(&app).look.script_id, "plasma");
+        assert_eq!(app.fixture("Deck").unwrap().1.look.script_id, "plasma");
+        assert_eq!(app.fixture("Lawn").unwrap().1.look.script_id, "aurora");
+        {
+            let db = app.db().unwrap();
+            assert_eq!(db::fixture(&db, "Deck").unwrap().unwrap().0.group, 2);
+            db::set_spaces(&db, "patio", &[]).unwrap();
+        }
+        app.tick(1).unwrap();
+        let runs = app.runs.lock().unwrap();
+        assert_eq!(runs["Deck"].group, playlist::PlaybackGroup::Manual(2));
+        assert_eq!(runs["Curtain"].group, playlist::PlaybackGroup::Manual(0));
     }
 
     #[test]

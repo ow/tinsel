@@ -3,7 +3,7 @@
 // Needs `npm run build` and a built backend (GLIMMER_BIN, default backend/target/debug/glimmer).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -34,6 +34,8 @@ const server = spawn(bin, [], {
     GLIMMER_AI_URL: "http://127.0.0.1:8097/v1",
     GLIMMER_AI_KEY: "",
     GLIMMER_AI_MODEL: "fake",
+    // Scans read a made-up scene, not the browser's stand-in camera.
+    GLIMMER_FAKE_CAMERA: "1",
     RUST_LOG: "glimmer=warn",
   },
   stdio: ["ignore", "inherit", "inherit"],
@@ -68,6 +70,11 @@ async function litFraction(page, selector) {
 
 const browser = await chromium.launch({
   executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+  // A stand-in camera, granted without asking: scanning a map opens it.
+  args: [
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
+  ],
 });
 let failed = false;
 try {
@@ -128,6 +135,61 @@ try {
     async () => (await litFraction(page, "main canvas:nth-of-type(2)")) > 0.01,
   );
   await page.screenshot({ path: `${shots}/lights.png`, fullPage: true });
+
+  // Verify the real engine/API and the settings UI reflect a local UDP send.
+  const startup = await until("startup UDP diagnostics", async () => {
+    const status = (
+      await (await page.request.get(`${origin}/api/state`)).json()
+    ).status;
+    const sample = Object.values(status)[0]?.startup;
+    return sample?.locallySentFrames > 0 && sample;
+  });
+  assert.ok(Number.isFinite(startup.firstLocalSendMs));
+  assert.equal(
+    startup.attemptedFrames,
+    startup.locallySentFrames + startup.notReadyFrames + startup.failedFrames,
+  );
+  await page.getByRole("link", { name: "Test curtain settings" }).click();
+  await page.getByText("Last playback start", { exact: true }).waitFor();
+  await page.getByText(/ms after start/).waitFor();
+  await page.getByText("Rendered / sent locally", { exact: true }).waitFor();
+  const traceLink = page.getByRole("link", { name: "Download playback trace" });
+  const traceUrl = new URL(await traceLink.getAttribute("href"), origin);
+  assert.equal((await fetch(traceUrl)).status, 401);
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    traceLink.click(),
+  ]);
+  const trace = JSON.parse(readFileSync(await download.path(), "utf8"));
+  assert.equal(
+    download.suggestedFilename(),
+    `${trace.controller}-playback.json`,
+  );
+  assert.ok(
+    trace.control.some((r) => r.phase === "verify" && r.error === null),
+  );
+  assert.ok(
+    trace.frames.some(
+      (f) =>
+        f.outcome === "sent" && f.packetsSent === 1 && f.localSendGapUs > 0,
+    ),
+  );
+  assert.ok(trace.changes[0].effect);
+  assert.ok(trace.frames[0].atUs >= trace.changes[0].requestedAtUs);
+  assert.ok(trace.capturedAtUs >= trace.frames.at(-1).atUs);
+  assert.ok(!JSON.stringify(trace).includes("fakefake"));
+  await page.getByText(/^\d+\.\d \/ \d+\.\d fps$/).waitFor();
+  for (const [width, height, file] of [
+    [390, 844, "playback-phone.png"],
+    [1280, 900, "startup-diagnostics.png"],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await traceLink.evaluate((link) =>
+      link.scrollIntoView({ block: "center" }),
+    );
+    await page.screenshot({ path: `${shots}/${file}` });
+  }
+  await page.goto(origin);
 
   // Pick an effect and change a setting on the light's page.
   await page.getByRole("heading", { name: "Test curtain" }).click();
@@ -619,6 +681,29 @@ try {
   await page.goto(`${origin}/effects/${imageEffect.id}`);
   await page.getByText("Try settings").waitFor();
 
+  // Custom includes user-created effects even when they have a category,
+  // while All still counts each effect only once.
+  await page.goto(`${origin}/effects`);
+  await page.getByRole("button", { name: /^Custom \d+$/ }).click();
+  await page
+    .getByRole("button", { name: /^Custom \d+$/, pressed: true })
+    .waitFor();
+  await page.getByRole("button", { name: /^Dots\b/ }).waitFor();
+  assert.equal(
+    await page.getByRole("button", { name: /^Rainbow\b/ }).count(),
+    0,
+  );
+  assert.equal(
+    await page
+      .getByRole("heading", { name: "Transitions", exact: true })
+      .count(),
+    0,
+  );
+  await page.getByRole("button", { name: /^All \d+$/ }).click();
+  await page
+    .getByRole("heading", { name: "Transitions", exact: true })
+    .waitFor();
+
   // Movies: a looping effect is uploaded and played from the string.
   const state = await (await page.request.get(`${origin}/api/state`)).json();
   const device = state.devices[0];
@@ -679,6 +764,21 @@ try {
   const status = (await (await page.request.get(`${origin}/api/state`)).json())
     .status[device.id];
   assert.equal(status.output, "live");
+  assert.ok(status.localFps > 0 && status.localFps <= status.fps);
+  assert.equal(status.recorder, undefined);
+  await until("playlist entry trace", async () => {
+    const r = await page.request.get(traceUrl.href);
+    assert.match(r.headers()["cache-control"], /no-store/);
+    const changes = (await r.json()).changes.filter(
+      (c) => c.playlist === playlist.id,
+    );
+    return (
+      changes.length >= 3 &&
+      changes[0].entry.index === 0 &&
+      changes[1].entry.index === 1 &&
+      changes[2].entry.startedAtMs > changes[0].entry.startedAtMs
+    );
+  });
 
   await page.goto(`${origin}/lights/Test%20curtain`);
   await page.getByText("Test loop").first().waitFor();
@@ -1193,13 +1293,229 @@ try {
   assert.equal(await page.getByText("White LED share").count(), 0);
   await page.screenshot({ path: `${shots}/lifx-settings.png`, fullPage: true });
 
+  // Linking the phone app: it makes up a secret, the signed-in user approves
+  // its challenge on a page of ours, and the app trades the secret for a
+  // session of its own that works as a bearer token.
+  {
+    const { createHash, randomBytes } = await import("node:crypto");
+    const secret = randomBytes(32).toString("hex");
+    const challenge = createHash("sha256").update(secret).digest("hex");
+    const claim = () =>
+      fetch(`${origin}/api/auth/app-token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: origin },
+        body: JSON.stringify({ secret }),
+      });
+    assert.equal(
+      (await claim()).status,
+      400,
+      "nothing to claim before approval",
+    );
+    // Someone who isn't signed in is sent to sign in and comes back.
+    const fresh = await browser.newContext();
+    const sheet = await fresh.newPage();
+    await sheet.goto(`${origin}/auth/app?challenge=${challenge}`);
+    await sheet.getByRole("heading", { name: "Link this iPhone?" }).waitFor();
+    await sheet.getByText("signed in as Sam").waitFor();
+    assert.equal((await claim()).status, 400, "not before the user says yes");
+    // The app's own address ends the sheet; a browser can't open it.
+    await sheet.route("glimmer://**", (r) => r.abort());
+    await sheet.getByRole("button", { name: "Link" }).click();
+    await sheet.getByRole("heading", { name: "Linked" }).waitFor();
+    await fresh.close();
+    const claimed = await claim();
+    assert.equal(claimed.status, 200, await claimed.clone().text());
+    const { token, user } = await claimed.json();
+    assert.equal(user, "Sam");
+    assert.equal((await claim()).status, 400, "a link is claimed once");
+    const asApp = (path, init = {}) =>
+      fetch(`${origin}${path}`, {
+        ...init,
+        headers: { Authorization: `Bearer ${token}`, Origin: origin },
+      });
+    assert.equal((await asApp("/api/state")).status, 200, "the token signs in");
+    assert.equal((await fetch(`${origin}/api/state`)).status, 401);
+    // Unlinking ends the app's session.
+    assert.equal(
+      (await asApp("/api/auth/logout", { method: "POST" })).status,
+      200,
+    );
+    assert.equal((await asApp("/api/state")).status, 401, "unlinked");
+  }
+
+  // Maps: binary code scan (as the iOS app drives it) + web map management.
+  {
+    // What the string's LEDs show: [r, g, b] each (the bytes are W, R, G, B).
+    const shown = () => {
+      const f = fake.state.lastFrame;
+      if (!f || f.length < 840) return [];
+      return Array.from({ length: 210 }, (_, i) => [
+        f[i * 4 + 1],
+        f[i * 4 + 2],
+        f[i * 4 + 3],
+      ]);
+    };
+    const all = (test) => shown().length === 210 && shown().every(test);
+    const call = async (method, path, data) => {
+      const r = await page.request.fetch(`${origin}${path}`, {
+        method,
+        data,
+        headers: { Origin: origin, "Content-Type": "application/json" },
+      });
+      assert.ok(r.ok(), `${method} ${path}: ${r.status()} ${await r.text()}`);
+      return r.json();
+    };
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`${origin}/maps`);
+    await page.getByText("No maps yet").waitFor();
+    await page.getByRole("button", { name: "New map" }).click();
+    await page.getByLabel("Name").fill("Front yard");
+    await page.getByRole("switch", { name: "Include Test curtain" }).click();
+    await page.screenshot({ path: `${shots}/map-new.png` });
+    await page.getByRole("button", { name: "Create map" }).click();
+    await page.getByText(/Scan angles in the Glimmer iPhone app/).waitFor();
+
+    const maps = await (await page.request.get(`${origin}/api/maps`)).json();
+    const mapId = maps[0].id;
+
+    // Start aiming + begin binary code cycle, verify binary pattern on string.
+    const started = await call("POST", `/api/maps/${mapId}/scan`, {
+      brightness: 90,
+    });
+    assert.ok(started.frames >= 14 && started.stepMs > 0);
+    await until("the string to light up white for aiming", () =>
+      all(([r, g, b]) => r === 45 && g === 45 && b === 45),
+    );
+    await call("POST", `/api/maps/${mapId}/scan/${started.scanId}/begin`, {});
+    await until("the string to show binary bit frames", () => {
+      const s = shown();
+      if (s.length !== 210) return false;
+      const lit = s.filter(
+        ([r, g, b]) => r === 90 && g === 90 && b === 90,
+      ).length;
+      const off = s.filter(([r, g, b]) => r === 0 && g === 0 && b === 0).length;
+      return lit > 40 && off > 40 && lit + off === 210;
+    });
+
+    // Project a 210-LED 3D curtain from two ARKit camera positions and submit
+    // pre-decoded sightings to POST /api/maps/{id}/views (as iOS does).
+    const projectView = (camX) => {
+      const [w, h, f] = [960, 720, 720];
+      const sightings = [];
+      for (let i = 0; i < 210; i++) {
+        const lx = -1.2 + ((i % 15) / 14) * 2.4;
+        const ly = 2.2 - (Math.floor(i / 15) / 13) * 1.8;
+        const lz = -3.0 + 0.05 * Math.sin(i * 0.4);
+        const cx = lx - camX;
+        const cy = -(ly - 1.3);
+        const cz = -lz;
+        sightings.push({
+          led: i,
+          x: w / 2 + (f * cx) / cz,
+          y: h / 2 + (f * cy) / cz,
+          quality: 0.95,
+          depthM: cz,
+        });
+      }
+      return {
+        width: w,
+        height: h,
+        sightings,
+        camera: {
+          fx: f,
+          fy: f,
+          cx: w / 2,
+          cy: h / 2,
+          width: w,
+          height: h,
+          transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, camX, 1.3, 0, 1],
+          session: "walk",
+          trackingNormal: true,
+        },
+      };
+    };
+
+    const first = await call(
+      "POST",
+      `/api/maps/${mapId}/views`,
+      projectView(-0.6),
+    );
+    assert.equal(first.found, 210);
+    await page.getByText(/One angle gives a flat picture/).waitFor();
+    await until("the string to show how sure the map is", () =>
+      all(([r, g, b]) => b === 0 && (r === 90 || g === 90)),
+    );
+
+    const second = await call(
+      "POST",
+      `/api/maps/${mapId}/views`,
+      projectView(0.6),
+    );
+    assert.equal(second.found, 210);
+    await page.getByText(/LEDs\s+placed in space/).waitFor();
+    const summary = async () =>
+      (await (await page.request.get(`${origin}/api/maps`)).json())[0];
+    const { counts, views } = await summary();
+    assert.equal(views, 2);
+    assert.ok(counts.crossed > 180, `${counts.crossed} LEDs placed in space`);
+    assert.equal(counts.unknown, 0, "every LED has a place");
+    await until("some LEDs to show green", () =>
+      shown().some(([r, g, b]) => g === 90 && r < 60 && b === 0),
+    );
+    await page.screenshot({ path: `${shots}/map.png`, fullPage: true });
+
+    // Putting the map to use lays the string's lights out by it.
+    await page.getByRole("switch", { name: "Use this map" }).click();
+    const state = async () =>
+      (await page.request.get(`${origin}/api/state`)).json();
+    await until(
+      "the string to be laid out by the map",
+      async () => (await state()).mapped.length === 1,
+    );
+    // The phone's scan showed confidence automatically. Stop it through the
+    // same endpoint the phone uses; the web switch hasn't been turned on yet.
+    const isQualityFrame = () =>
+      all(([r, g, b]) => b === 0 && (r === 90 || g === 90));
+    await call("DELETE", `/api/maps/${mapId}/scan`);
+    await until(
+      "the string to stop showing the phone scan",
+      () => !isQualityFrame(),
+    );
+
+    // Independently verify the web switch starts and stops the display.
+    const showQuality = page.getByRole("switch", {
+      name: "Show how sure the map is",
+    });
+    const checked = (on) =>
+      showQuality.and(page.locator(`[aria-checked="${on}"]`));
+    await checked(false).click();
+    await checked(true).waitFor();
+    await until("the web switch to paint the string", isQualityFrame);
+    await checked(true).click();
+    await checked(false).waitFor();
+    await until(
+      "the web switch to stop painting the string",
+      () => !isQualityFrame(),
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: `${shots}/map-phone.png`, fullPage: true });
+    await page.goto(`${origin}/maps`);
+    await page.getByText("In use").waitFor();
+    await page.screenshot({ path: `${shots}/maps-phone.png` });
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+
   assert.deepEqual(errors, [], "no browser errors");
   console.log(
-    "UI checks passed: add string, light settings page, stream, effects, presets, shared and own shuffled transitions, settings, editor preview, new script, movie upload, playlist pages, AI preset names (with and without pictures), AI looks, AI playlists, power off, splitting a string, LIFX zones.",
+    "UI checks passed: add string, light settings page, stream, effects, presets, shared and own shuffled transitions, settings, editor preview, new script, movie upload, playlist pages, AI preset names (with and without pictures), AI looks, AI playlists, power off, splitting a string, LIFX zones, linking the phone app, scanning a map, scanning from video.",
   );
 } catch (e) {
   failed = true;
   console.error(e);
+  // What the page looked like when it went wrong.
+  for (const context of browser.contexts())
+    for (const page of context.pages())
+      await page.screenshot({ path: `${shots}/failure.png` }).catch(() => {});
 } finally {
   await browser.close();
   server.kill();

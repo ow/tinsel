@@ -169,45 +169,44 @@ function LightCard({
 export function LightsPage() {
   const { state } = useApp();
   const [adding, setAdding] = useState(false);
-  const add = <AddDevice open={adding} onOpenChange={setAdding} />;
-  if (!state.fixtures.length) {
-    return (
-      <div className="mx-auto max-w-md py-20 text-center">
-        <h1 className="text-xl font-semibold">No lights yet</h1>
-        <p className="mt-2 text-sm text-muted">
-          Add a Twinkly string or LIFX bulb by its IP address to get started.
-        </p>
-        <Button
-          variant="primary"
-          className="mt-6"
-          onClick={() => setAdding(true)}
-        >
-          <Plus size={16} /> Add a device
-        </Button>
-        {add}
-      </div>
-    );
-  }
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Lights</h1>
-          <p className="mt-1 text-sm text-muted">
-            What every device is showing right now. The gear on a light opens
-            its settings.
+    <>
+      {!state.fixtures.length ? (
+        <div className="mx-auto max-w-md py-20 text-center">
+          <h1 className="text-xl font-semibold">No lights yet</h1>
+          <p className="mt-2 text-sm text-muted">
+            Find Twinkly lights on your network or add a device manually.
           </p>
+          <Button
+            variant="primary"
+            className="mt-6"
+            onClick={() => setAdding(true)}
+          >
+            <Plus size={16} /> Add a device
+          </Button>
         </div>
-        <Button onClick={() => setAdding(true)}>
-          <Plus size={16} /> Add a device
-        </Button>
-      </div>
-      {add}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {state.fixtures.map((item) => (
-          <LightCard key={item.fixture.id} item={item} state={state} />
-        ))}
-      </div>
-    </div>
+      ) : (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight">Lights</h1>
+              <p className="mt-1 text-sm text-muted">
+                What every device is showing right now. The gear on a light
+                opens its settings.
+              </p>
+            </div>
+            <Button onClick={() => setAdding(true)}>
+              <Plus size={16} /> Add a device
+            </Button>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {state.fixtures.map((item) => (
+              <LightCard key={item.fixture.id} item={item} state={state} />
+            ))}
+          </div>
+        </div>
+      )}
+      <AddDevice open={adding} onOpenChange={setAdding} />
+    </>
   );
 }

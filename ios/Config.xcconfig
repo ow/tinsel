@@ -1,0 +1,6 @@
+// The app's identity. Put your own in Local.xcconfig (not in Git), e.g.
+//   PRODUCT_BUNDLE_IDENTIFIER = com.yourname.glimmer
+//   DEVELOPMENT_TEAM = ABCDE12345
+PRODUCT_BUNDLE_IDENTIFIER = com.example.glimmer
+DEVELOPMENT_TEAM =
+#include? "Local.xcconfig"

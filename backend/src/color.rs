@@ -186,6 +186,25 @@ impl Output {
         self.order.len()
     }
 
+    /// Bytes for `leds` LEDs showing exactly `colors` (black where there
+    /// are none): no gamma, gains or white LED, only the byte order. For
+    /// scanning a map, where the camera has to tell pure red, green and
+    /// blue apart.
+    pub fn encode_raw(&self, colors: &[[u8; 3]], leds: usize, out: &mut Vec<u8>) {
+        out.clear();
+        for i in 0..leds {
+            let c = colors.get(i).copied().unwrap_or([0; 3]);
+            for o in self.order.bytes() {
+                out.push(match o {
+                    b'R' => c[0],
+                    b'G' => c[1],
+                    b'B' => c[2],
+                    _ => 0,
+                });
+            }
+        }
+    }
+
     /// Converts one perceptual frame (`brightness` per LED) to device bytes.
     pub fn encode(&self, frame: &[f32], brightness: &[f32], out: &mut Vec<u8>) {
         out.clear();
@@ -257,5 +276,7 @@ mod tests {
         };
         o.encode(&[1.0, 0.5, 0.0], &[0.5], &mut out);
         assert_eq!(out, [128, 64, 0]);
+        Output::for_bytes_per_led(4).encode_raw(&[[9, 8, 7]], 2, &mut out);
+        assert_eq!(out, [0, 9, 8, 7, 0, 0, 0, 0]);
     }
 }

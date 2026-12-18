@@ -90,6 +90,7 @@ pub struct Client {
     base: String,
     agent: ureq::Agent,
     token: Mutex<Option<Token>>,
+    recorder: Option<crate::playback::Recorder>,
 }
 
 fn code_ok(value: &Value) -> Result<()> {
@@ -110,7 +111,22 @@ impl Client {
             base: format!("http://{ip}/xled/v1"),
             agent,
             token: Mutex::new(None),
+            recorder: None,
         }
+    }
+
+    pub fn recording(mut self, recorder: crate::playback::Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    fn measured<T>(&self, phase: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let result = f();
+        if let Some(recorder) = &self.recorder {
+            recorder.control(phase, start, result.as_ref().err().map(String::as_str));
+        }
+        result
     }
 
     fn url(&self, path: &str) -> String {
@@ -150,29 +166,71 @@ impl Client {
             .ok_or_else(|| "no firmware version".into())
     }
 
+    /// Onboard this device onto a WiFi network *without the Twinkly app*:
+    /// read the gestalt for its MAC and firmware version, then POST the
+    /// RC4-encrypted credentials to `/xled/v1/network/status`. The device
+    /// must be in AP mode (after a factory reset) on `192.168.4.1`.
+    pub fn onboard(&self, ssid: &str, password: &str) -> Result<()> {
+        let g = self.gestalt()?;
+        let fw = self.firmware().unwrap_or_default();
+        let encrypt_ssid = crate::onboard::encrypts_ssid(&fw);
+        let mac = g
+            .mac
+            .as_deref()
+            .and_then(Self::parse_mac)
+            .ok_or("gestalt reported no MAC address")?;
+        let payload = crate::onboard::build_payload(&mac, ssid, password, encrypt_ssid);
+        let body = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+        // The onboarding POST is unauthenticated: no token exists this early.
+        let response = self.agent.post(self.url("network/status")).send_json(&body);
+        let (_, v) = Self::read(response)?;
+        code_ok(&v).map_err(|e| format!("network/status: {e}"))
+    }
+
+    /// Parse a `xx:xx:xx:xx:xx:xx` (or `xx-xx-…`) MAC address into 6 bytes.
+    fn parse_mac(s: &str) -> Option<[u8; 6]> {
+        let parts: Vec<&str> = s.split([':', '-']).collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        let mut out = [0u8; 6];
+        for (i, p) in parts.iter().enumerate() {
+            out[i] = u8::from_str_radix(p, 16).ok()?;
+        }
+        Some(out)
+    }
+
     fn login(&self) -> Result<Token> {
-        let challenge = STANDARD.encode(rand::random::<[u8; 32]>());
-        let (_, v): (_, Value) = Self::read(
-            self.agent
-                .post(self.url("login"))
-                .send_json(json!({ "challenge": challenge })),
-        )?;
-        let text = v["authentication_token"]
-            .as_str()
-            .ok_or("login returned no token")?
-            .to_string();
-        let raw: [u8; 8] = STANDARD
-            .decode(&text)
-            .map_err(|e| e.to_string())?
-            .try_into()
-            .map_err(|_| "token is not 8 bytes".to_string())?;
-        let (_, v): (_, Value) = Self::read(
-            self.agent
-                .post(self.url("verify"))
-                .header("X-Auth-Token", &text)
-                .send_json(json!({})),
-        )?;
-        code_ok(&v)?;
+        let (text, raw) = self
+            .measured("login", || {
+                let challenge = STANDARD.encode(rand::random::<[u8; 32]>());
+                let (_, v): (_, Value) = Self::read(
+                    self.agent
+                        .post(self.url("login"))
+                        .send_json(json!({ "challenge": challenge })),
+                )?;
+                let text = v["authentication_token"]
+                    .as_str()
+                    .ok_or("login returned no token")?
+                    .to_string();
+                let raw: [u8; 8] = STANDARD
+                    .decode(&text)
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "token is not 8 bytes".to_string())?;
+                Ok((text, raw))
+            })
+            .map_err(|e| format!("login: {e}"))?;
+        self.measured("verify", || {
+            let (_, v): (_, Value) = Self::read(
+                self.agent
+                    .post(self.url("verify"))
+                    .header("X-Auth-Token", &text)
+                    .send_json(json!({})),
+            )?;
+            code_ok(&v)
+        })
+        .map_err(|e| format!("verify: {e}"))?;
         Ok(Token {
             text,
             raw,
@@ -187,13 +245,15 @@ impl Client {
             if token.verified.elapsed() < VERIFY_EVERY {
                 return Ok((token.text.clone(), token.raw));
             }
-            let verified = Self::read::<Value>(
-                self.agent
-                    .post(self.url("verify"))
-                    .header("X-Auth-Token", &token.text)
-                    .send_json(json!({})),
-            )
-            .and_then(|(_, v)| code_ok(&v));
+            let verified = self.measured("reverify", || {
+                Self::read::<Value>(
+                    self.agent
+                        .post(self.url("verify"))
+                        .header("X-Auth-Token", &token.text)
+                        .send_json(json!({})),
+                )
+                .and_then(|(_, v)| code_ok(&v))
+            });
             if verified.is_ok() {
                 token.verified = Instant::now();
                 return Ok((token.text.clone(), token.raw));
@@ -226,6 +286,7 @@ impl Client {
         for attempt in 0..2 {
             let (token, _) = self.token()?;
             let url = self.url(path);
+            let start = Instant::now();
             let response = match (method, &body) {
                 ("GET", _) => self.agent.get(&url).header("X-Auth-Token", &token).call(),
                 ("DELETE", _) => self
@@ -250,7 +311,22 @@ impl Client {
                     .header("X-Auth-Token", &token)
                     .send_json(json!({})),
             };
-            match Self::read::<Value>(response) {
+            let response = Self::read::<Value>(response);
+            let phase = match (method, path) {
+                ("GET", "led/mode") => Some("readMode"),
+                ("POST", "led/mode") => Some("setMode"),
+                ("POST", "led/out/brightness") => Some("setBrightness"),
+                _ => None,
+            };
+            if let (Some(recorder), Some(phase)) = (&self.recorder, phase) {
+                let error = match &response {
+                    Err(e) => Some(e.as_str()),
+                    Ok((_, v)) if code_ok(v).is_err() => Some("device"),
+                    Ok(_) => None,
+                };
+                recorder.control(phase, start, error);
+            }
+            match response {
                 Err(e) if e.starts_with("401") && attempt == 0 => self.forget_token(),
                 Err(e) => return Err(format!("{method} {path}: {e}")),
                 Ok((_, v)) => {

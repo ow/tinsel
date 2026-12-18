@@ -46,7 +46,7 @@
       inherit frontend backend;
       default = backend;
       container = pkgs.dockerTools.buildLayeredImage {
-        name = "ghcr.io/fruitiex/glimmer";
+        name = "tinsel";
         tag = "main";
         contents = [backend frontend pkgs.cacert pkgs.tzdata pkgs.coreutils];
         extraCommands = ''mkdir -p data tmp; chmod 1777 tmp'';

@@ -2,6 +2,7 @@ mod ai;
 mod api;
 mod app;
 mod builtin;
+mod cameramap;
 mod color;
 mod db;
 mod device;
@@ -11,6 +12,9 @@ mod layout;
 mod model;
 mod mqtt;
 mod oidc;
+mod onboard;
+mod pace;
+mod playback;
 mod playlist;
 mod preview;
 mod proposals;
@@ -54,7 +58,9 @@ fn probe(ip: &str, seconds: f64, fps: f64) -> Result<(), String> {
                 px.copy_from_slice(&[r, g, b]);
             }
         }
-        sender.send(&token, &frame).map_err(|e| e.to_string())?;
+        sender
+            .send(&token, &frame)
+            .map_err(|(_, e)| e.to_string())?;
         frames += 1;
         next += period;
         let now = Instant::now();
@@ -220,6 +226,83 @@ fn describe_zones(zones: &[device::lifx::Hsbk]) -> String {
     format!("{white}/{n} white ({range}), {colour}/{n} colour, {black}/{n} black")
 }
 
+/// `glimmer onboard <ssid> <password> [device-ip]`: put a freshly-reset Twinkly
+/// onto your WiFi *without the Twinkly app*.
+///
+/// The device must be in AP mode — reset it, and connect your machine to its
+/// `Twinkly_xxxx` access point (password `Twinkly2019`); in AP mode the device
+/// sits at the static IP 192.168.4.1. Glimmer reads its MAC + firmware,
+/// RC4-encrypts your credentials the way the official app does, and hands them
+/// to the device. It then joins your network, gets a DHCP address, and shows up
+/// in discovery — no app, no account, no Bluetooth.
+fn onboard(args: &[String]) -> Result<(), String> {
+    let ssid = args
+        .get(2)
+        .ok_or("usage: glimmer onboard <ssid> <password> [device-ip]")?;
+    let password = args
+        .get(3)
+        .ok_or("usage: glimmer onboard <ssid> <password> [device-ip]")?;
+    // Default to the AP-mode static IP; pass another to reach a device you've
+    // reached some other way (e.g. a wired Plus controller).
+    let ip = args
+        .get(4)
+        .cloned()
+        .unwrap_or_else(|| "192.168.4.1".to_string());
+
+    println!("[onboard] connecting to {ip} (AP mode)…");
+    let client = device::Client::new(&ip);
+    let gestalt = client.gestalt()?;
+    println!(
+        "[onboard] device {} {} fw {}",
+        gestalt
+            .product_code
+            .clone()
+            .unwrap_or_else(|| "unknown".into()),
+        ip,
+        client.firmware().unwrap_or_default(),
+    );
+    client.onboard(ssid, password)?;
+    println!("[onboard] credentials sent — the device is joining {ssid}…");
+    println!("[onboard] waiting for it to appear on the network (press Ctrl-C to stop)…");
+
+    // After joining, the device leaves 192.168.4.1 and gets a DHCP address on
+    // your network. Poll discovery and report anything new.
+    let mut known: Vec<String> = device::discover_default()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !d.ip.starts_with("127.") && !d.ip.starts_with("192.168.4."))
+        .map(|d| d.ip)
+        .collect();
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let devs = match device::discover_default() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[onboard] discovery: {e}");
+                continue;
+            }
+        };
+        for d in &devs {
+            if d.ip.starts_with("127.") || d.ip.starts_with("192.168.4.") {
+                continue;
+            }
+            if !known.iter().any(|k| k == &d.ip) {
+                let label = match d.product.as_deref() {
+                    Some(p) if !p.is_empty() => p,
+                    _ => &d.name,
+                };
+                println!(
+                    "[onboard] online: {} {} → {}",
+                    label,
+                    d.leds.map(|n| format!("{n} LEDs")).unwrap_or_default(),
+                    d.ip,
+                );
+                known.push(d.ip.clone());
+            }
+        }
+    }
+}
+
 fn env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -275,6 +358,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lifx(addr, seconds, fps)?;
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("onboard") {
+        onboard(&args)?;
+        return Ok(());
+    }
 
     let data = PathBuf::from(env("GLIMMER_DATA_DIR").unwrap_or("data".into()));
     std::fs::create_dir_all(&data)?;
@@ -323,9 +410,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dev_login && oidc.is_some() {
         return Err("GLIMMER_DEV_LOGIN can't be combined with OIDC sign-in".into());
     }
-    if oidc.is_none() && !dev_login {
+    let tailscale_login = match std::env::var("GLIMMER_TAILSCALE_LOGIN") {
+        Ok(login) => {
+            let proof = std::env::var("GLIMMER_TAILSCALE_PROXY_TOKEN")
+                .map_err(|_| "GLIMMER_TAILSCALE_LOGIN requires GLIMMER_TAILSCALE_PROXY_TOKEN")?;
+            Some(web::TailscaleLogin::new(
+                login,
+                env("GLIMMER_TAILSCALE_NAME"),
+                &proof,
+            )?)
+        }
+        Err(std::env::VarError::NotPresent) => {
+            if std::env::var_os("GLIMMER_TAILSCALE_PROXY_TOKEN").is_some() {
+                return Err(
+                    "GLIMMER_TAILSCALE_PROXY_TOKEN requires GLIMMER_TAILSCALE_LOGIN".into(),
+                );
+            }
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if tailscale_login.is_some() {
+        if dev_login || oidc.is_some() {
+            return Err(
+                "GLIMMER_TAILSCALE_LOGIN can't be combined with development or OIDC sign-in".into(),
+            );
+        }
+        if !origin.starts_with("https://") {
+            return Err("GLIMMER_TAILSCALE_LOGIN requires an HTTPS GLIMMER_ORIGIN".into());
+        }
+        tracing::info!("sign-in through private Tailscale Serve");
+    }
+    if oidc.is_none() && !dev_login && tailscale_login.is_none() {
         tracing::warn!(
-            "no sign-in method configured; set GLIMMER_OIDC_* (or GLIMMER_DEV_LOGIN=1 locally)"
+            "no sign-in method configured; set GLIMMER_OIDC_*, GLIMMER_TAILSCALE_LOGIN, or GLIMMER_DEV_LOGIN=1 locally"
         );
     }
 
@@ -356,6 +474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         origin,
         oidc,
         dev_login,
+        tailscale_login,
         feedback_hub.as_deref(),
     );
     let bind = env("GLIMMER_BIND").unwrap_or("127.0.0.1:3111".into());

@@ -255,11 +255,31 @@ export interface DeviceStatus {
   mode: string | null;
   output: "idle" | "live" | "movie";
   fps: number;
+  localFps?: number | null;
   lateFrames: number;
+  startup?: {
+    startTickMs: number;
+    firstLocalSendMs: number | null;
+    attemptedFrames: number;
+    locallySentFrames: number;
+    notReadyFrames: number;
+    failedFrames: number;
+    lateFrames: number;
+    elapsedMs: number;
+  } | null;
   error: string | null;
   movie: string | null;
   fixtureErrors: Record<string, string>;
   gestalt: Gestalt | null;
+}
+
+export interface DiscoveredDevice {
+  ip: string;
+  name: string;
+  reportedName?: string | null;
+  product: string | null;
+  productCode: string | null;
+  leds: number | null;
 }
 
 export interface FixtureLayout {
@@ -276,6 +296,8 @@ export interface AppState {
     layout: FixtureLayout | null;
     playing: Playing | null;
   }[];
+  /** Ids of the strings whose lights are laid out by a map that is in use. */
+  mapped: string[];
   presets: Preset[];
   playlists: Playlist[];
   settings: Settings;
@@ -288,6 +310,63 @@ export interface AuthStatus {
   user: string | null;
   oidc: boolean;
   devLogin: boolean;
+  tailscaleLogin?: boolean;
+}
+
+/** How an LED's place in a map is known, best first. */
+export type LedFix = "crossed" | "ray" | "between" | "flat" | "unknown";
+
+/** `[x, y, z, confidence, fix, views]`: x right, y up, z towards the first camera. */
+export type MapLed = [number, number, number, number, LedFix, number];
+
+export interface MapString {
+  deviceId: string;
+  name: string;
+  ledCount: number;
+}
+
+export interface MapSummary {
+  id: string;
+  name: string;
+  devices: MapString[];
+  ledCount: number;
+  /** Angles scanned. */
+  views: number;
+  counts: Record<LedFix, number>;
+  /** Whether the lights use the map. */
+  applied: boolean;
+  updated: number;
+}
+
+/** One scan of the map from one spot. */
+export interface MapView {
+  id: string;
+  created: number;
+  width: number;
+  height: number;
+  /** LEDs the camera made out. */
+  seen: number;
+  /** …and how many of those the solved map agrees with. */
+  agreed: number;
+  /** How far the camera moved during the scan, in pixels. */
+  drift: number;
+  /** Share of the lit picture that washed out to white, 0..1. */
+  washedOut: number;
+  /** Where the camera stood, once the map could place this angle. */
+  position: [number, number, number] | null;
+  forward: [number, number, number] | null;
+}
+
+export interface MapDetail extends Omit<MapSummary, "views"> {
+  views: MapView[];
+  leds: MapLed[];
+  /** Degrees the camera sees along the picture's long side, as solved. */
+  fieldOfView: number | null;
+  /** Mean disagreement between angles, in thousandths of the picture's long side. */
+  error: number | null;
+  problem: string | null;
+  /** The longest side of the lights in metres, once the phone app has measured it. */
+  spanM: number | null;
 }
 
 export class ApiError extends Error {
@@ -322,6 +401,31 @@ export async function api<T>(
     const message =
       body && typeof body === "object" && typeof body.message === "string"
         ? body.message
+        : `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
+  return data as T;
+}
+
+/** Posts a file as the request body (a camera picture). */
+export async function postBlob<T>(path: string, body: Blob): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: { "Content-Type": body.type || "application/octet-stream" },
+    body,
+    credentials: "same-origin",
+  });
+  const text = await response.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!response.ok) {
+    const message =
+      data && typeof data === "object" && "message" in data
+        ? String((data as { message: unknown }).message)
         : `Request failed (${response.status})`;
     throw new ApiError(message, response.status);
   }
